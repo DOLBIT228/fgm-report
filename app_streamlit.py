@@ -85,6 +85,7 @@ BOOKING_METHOD_ENUM = {
 
 BASE_SOURCE_ID = "35"
 CATALOG_SITE_SOURCE_ID = "UC_CATALOG"  # Каталог (Сайт)
+CHAT_BOT_SOURCE_ID = "UC_O6X5A5"       # Чат-бот
 
 # ======================================================
 # HELPERS
@@ -219,7 +220,9 @@ UNSUCCESSFUL_AS_CALL_59 = {"C59:APOLOGY", "C59:14", "C59:16", "C59:17", "C59:18"
 # STAGE -> LEVEL (SITE funnel 47)
 # ======================================================
 SITE_STAGE_TO_LEVEL = {
-    # Взято = Розсилка > ... > не додзвон (включно) (+ Немає в месенджерах)
+    # Взято = Угода в роботі > ... > не додзвон (включно) (+ Немає в месенджерах)
+    "C47:UC_4LUBZ2": 1,        # Угода в роботі
+    "C47:UC_J2LBU1": 1,        # Набрані
     "C47:PREPARATION": 1,      # Розсилка
     "C47:PREPAYMENT_INVOIC": 1,# 2 дзвінок
     "C47:UC_FN3M0F": 1,        # 3 дзвінок
@@ -254,18 +257,48 @@ SITE_AS_CALL = {              # Не ЦА/Придбали/Не в пошука�
     "C47:UC_0TGJPJ",          # Не в пошуках обручок
 }
 
+# ======================================================
+# STAGE -> LEVEL (funnel 65 для угод Чат-бота, створених одразу в ній)
+# ======================================================
+# Як і при переході в 65 з інших воронок, рахуємо максимум до "Дозвон"
+RINGS_BORN_IGNORE = {
+    "C65:NEW",          # Новий запит
+    "C65:WON",
+    "C65:UC_0THY0L", "C65:UC_BWC9TT", "C65:UC_92SR19", "C65:APOLOGY",  # роздільники "----"
+}
+RINGS_BORN_AS_TAKEN = {
+    "C65:PREPAYMENT_INVOIC",  # Взяті у роботу
+    "C65:UC_A6D68J",          # Написали в бот
+    "C65:UC_6S9IKE",          # НЕ НАПИСАЛИ В БОТ
+    "C65:LOSE",               # Угода програна
+}
+
+def rings_born_level_from_stage(stage_id: str) -> int:
+    if stage_id in RINGS_BORN_IGNORE:
+        return 0
+    if stage_id in RINGS_BORN_AS_TAKEN:
+        return 1
+    return 2  # Додзвон і далі
+
+def site_level_from_stage(stage_id: str) -> int:
+    if stage_id in SITE_IGNORE:
+        return 0
+    if stage_id in SITE_AS_TAKEN:
+        return 1
+    if stage_id in SITE_AS_CALL:
+        return 2
+    return SITE_STAGE_TO_LEVEL.get(stage_id, 0)
+
 def level_from_stage(direction_key: str, category_id: int, stage_id: str) -> int:
     # direction_key: "instagram" або "site"
     if direction_key == "site":
-        if stage_id in SITE_IGNORE:
-            return 0
-        if stage_id in SITE_AS_TAKEN:
-            return 1
-        if stage_id in SITE_AS_CALL:
-            return 2
-        return SITE_STAGE_TO_LEVEL.get(stage_id, 0)
+        return site_level_from_stage(stage_id)
 
     # instagram/default
+    # Угоди з інстаграм-джерел (напр. Чат-бот) теж працюють у воронці 47
+    if category_id == CAT_SITE:
+        return site_level_from_stage(stage_id)
+
     if category_id == CAT_CRM_FGM:
         if stage_id in UNSUCCESSFUL_IGNORE_59:
             return 0
@@ -633,7 +666,21 @@ def last_stage_change_before_day(history_rows, target_day: date):
                 last_dt = dt
     return last_dt
 
-def max_levels_before_and_on_day(direction_key: str, history_rows, target_day: date):
+def born_in_category(history_rows, category_id: int) -> bool:
+    # Угода створена одразу в цій воронці (перший запис історії стадій)
+    first_dt = None
+    first_cat = None
+    for row in history_rows:
+        dt = parse_dt(row.get("CREATED_TIME"))
+        if not dt:
+            continue
+        if first_dt is None or dt < first_dt:
+            first_dt = dt
+            first_cat = int(row.get("CATEGORY_ID", -1))
+    return first_cat == category_id
+
+def max_levels_before_and_on_day(direction_key: str, history_rows, target_day: date, rings_by_stage: bool = False):
+    # rings_by_stage: угода створена одразу в 65 — рівні в 65 рахуються за її стадіями
     max_before = 0
     max_today = 0
     had_today = False
@@ -646,7 +693,10 @@ def max_levels_before_and_on_day(direction_key: str, history_rows, target_day: d
         cat = int(row.get("CATEGORY_ID", -1))
         stg = row.get("STAGE_ID", "")
 
-        lvl = level_from_stage(direction_key, cat, stg)
+        if rings_by_stage and cat == CAT_RINGS_TO_OTHER:
+            lvl = rings_born_level_from_stage(stg)
+        else:
+            lvl = level_from_stage(direction_key, cat, stg)
         if lvl <= 0:
             continue
 
@@ -662,8 +712,8 @@ def max_levels_before_and_on_day(direction_key: str, history_rows, target_day: d
 
     return had_today, max_before, max_today
 
-def levels_gained_on_day(direction_key: str, history_rows, target_day: date):
-    had_today, max_before, max_today = max_levels_before_and_on_day(direction_key, history_rows, target_day)
+def levels_gained_on_day(direction_key: str, history_rows, target_day: date, rings_by_stage: bool = False):
+    had_today, max_before, max_today = max_levels_before_and_on_day(direction_key, history_rows, target_day, rings_by_stage)
 
     if not had_today:
         return set(), "Не було змін статусів у цей день", max_before, max_today
@@ -747,7 +797,8 @@ def build_report(manager_id: int, target_day: date, direction_key: str):
         booking_raw = d.get(BOOKING_METHOD_FIELD)
         booking_method = booking_method_from_raw(booking_raw)
 
-        if direction_key == "site" and stage_now == "C47:UC_DBKQMB":
+        # Подвійні у воронці 47 не рахуються в жодному напрямку (там бувають і угоди Чат-бота)
+        if stage_now == "C47:UC_DBKQMB":
             continue
 
         if direction_key == "instagram":
@@ -762,10 +813,13 @@ def build_report(manager_id: int, target_day: date, direction_key: str):
 
         history = fetch_stagehistory(deal_id)
         moved_to_base_today = moved_to_category_on_day(history, target_day, CAT_BASE)
-        moved_to_rings_today = moved_to_category_on_day(history, target_day, CAT_RINGS_TO_OTHER)
+        # Угоди Чат-бота, створені одразу в 65, рахуються за стадіями 65, а не як перехід у воронку:
+        # інакше "Взято, Дозвон" ставились у день створення, а не в день, коли угоду взяли
+        born_in_rings = source_id == CHAT_BOT_SOURCE_ID and born_in_category(history, CAT_RINGS_TO_OTHER)
+        moved_to_rings_today = not born_in_rings and moved_to_category_on_day(history, target_day, CAT_RINGS_TO_OTHER)
 
         if moved_to_base_today:
-            _, _, max_today = max_levels_before_and_on_day(direction_key, history, target_day)
+            _, _, max_today = max_levels_before_and_on_day(direction_key, history, target_day, born_in_rings)
             base_max_level = max(3, min(max_today, 4))  # мінімум до ЦА, максимум до Зацікавлені
             base_levels = set(range(1, base_max_level + 1))
 
@@ -812,7 +866,7 @@ def build_report(manager_id: int, target_day: date, direction_key: str):
             })
             continue
 
-        if cat_now == CAT_RINGS_TO_OTHER:
+        if cat_now == CAT_RINGS_TO_OTHER and not born_in_rings:
             skipped["CATEGORY 65: не було переходу в цю воронку у цей день"] += 1
             continue
 
@@ -828,7 +882,7 @@ def build_report(manager_id: int, target_day: date, direction_key: str):
         # рахуємо як "База" (тільки у Підсумку за день + Деталізації),
         # без розбивки по джерелах/Україна-Закордон.
         if source_id == BASE_SOURCE_ID:
-            _, _, max_today = max_levels_before_and_on_day(direction_key, history, target_day)
+            _, _, max_today = max_levels_before_and_on_day(direction_key, history, target_day, born_in_rings)
             base_max_level = max(3, min(max_today, 4))  # мінімум до ЦА, максимум до Зацікавлені
             base_levels = set(range(1, base_max_level + 1))
 
@@ -866,7 +920,7 @@ def build_report(manager_id: int, target_day: date, direction_key: str):
             continue
 
         # ---------- DAY ----------
-        day_levels, day_reason, _, _ = levels_gained_on_day(direction_key, history, target_day)
+        day_levels, day_reason, _, _ = levels_gained_on_day(direction_key, history, target_day, born_in_rings)
 
         counted_to = ""
         reason_text = ""
