@@ -379,6 +379,14 @@ SOURCE_ID_TO_NAME = {
     "34": "Лендинг Каблучки 1 грам",
     "35": "Лендинг 2 за 1 ОФФЕР",
     "UC_61JD9N": "Лендинг - стара ціна 2025",
+    "UC_UGA39I": "РК лендинг основа Укр",
+    "UC_UFNUCY": "РК лендинг основа Закордон",
+    "UC_JRKND5": "Лендинг реклама біо",
+    "UC_I4TZBI": "Лендинг раннє бронювання",
+    "UC_YM6LI5": "Лендинг раннє бронювання (тест)",
+    "UC_6ZN170": "Лендинг бронювання каблучки",
+    "UC_0KVHEY": "Лендинг діамант каблучки",
+    "UC_DEWDEX": "Лендинг умови 2027",
     "UC_UM9TLI": "Телеграм ширина ЧП 2025",
     "UC_WC44MV": "Телеграм діаманат ЧП 2025",
     "UC_ZCTGEP": "Телеграм платина ЧП 2025",
@@ -411,6 +419,14 @@ LANDING_SOURCE_NAMES = {
     "Лендинг Каблучки 1 грам",
     "Лендинг 2 за 1 ОФФЕР",
     "Лендинг - стара ціна 2025",
+    "РК лендинг основа Укр",
+    "РК лендинг основа Закордон",
+    "Лендинг реклама біо",
+    "Лендинг раннє бронювання",
+    "Лендинг раннє бронювання (тест)",
+    "Лендинг бронювання каблучки",
+    "Лендинг діамант каблучки",
+    "Лендинг умови 2027",
 }
 
 TELEGRAM_SOURCE_NAMES = {
@@ -454,6 +470,43 @@ def bucket_from_source_site(source_id: str) -> str:
     if sname in LANDING_SOURCE_NAMES:
         return "Лендинг"
     return None
+
+# Угода рахується в напрямку тієї воронки, де її опрацьовували, а не за джерелом:
+# напр. Чат-бот буває і в 47 (Сайт), і в 59 (Інстаграм)
+WORK_FUNNEL_DIRECTION = {CAT_SITE: "site", CAT_CRM_FGM: "instagram"}
+
+def work_funnel_on_day(history_rows, target_day: date):
+    # Остання робоча воронка (47 або 59) в історії стадій до кінця дня звіту включно
+    last_dt = None
+    last_cat = None
+    for row in history_rows:
+        cat = int(row.get("CATEGORY_ID", -1))
+        if cat not in WORK_FUNNEL_DIRECTION:
+            continue
+        dt = parse_dt(row.get("CREATED_TIME"))
+        if not dt:
+            continue
+        d = to_local_date(dt)
+        if d is None or d > target_day:
+            continue
+        if last_dt is None or dt > last_dt:
+            last_dt = dt
+            last_cat = cat
+    return last_cat
+
+def deal_direction(history_rows, target_day: date, source_id: str) -> str:
+    cat = work_funnel_on_day(history_rows, target_day)
+    if cat is not None:
+        return WORK_FUNNEL_DIRECTION[cat]
+    # Угода не була в робочих воронках (напр. створена одразу в 65) — за джерелом
+    return "site" if bucket_from_source_site(source_id) else "instagram"
+
+def deal_bucket(direction_key: str, source_id: str, term_text: str) -> str:
+    if direction_key == "site":
+        if bucket_from_source_site(source_id):
+            return bucket_from_source_site(source_id)
+        return "Чат-бот" if source_id == CHAT_BOT_SOURCE_ID else "Інше"
+    return bucket_from_source_instagram(source_id, term_text) or "Інше"
 
 def instagram_term_segment(term_text: str) -> str:
     return "Ближчий час" if _norm(term_text) == _norm("Ближчим часом") else "Майбутнє"
@@ -801,17 +854,14 @@ def build_report(manager_id: int, target_day: date, direction_key: str):
         if stage_now == "C47:UC_DBKQMB":
             continue
 
-        if direction_key == "instagram":
-            preview_bucket = bucket_from_source_instagram(source_id, term_text)
-        else:
-            preview_bucket = bucket_from_source_site(source_id)
-
-        # Угода з джерелом іншого напрямку не рахується в цьому звіті
-        # (у т.ч. переходи в Базу 35 і воронку 65 — інакше вони йшли в обидва звіти)
-        if preview_bucket is None:
-            continue
-
         history = fetch_stagehistory(deal_id)
+
+        # Угода з іншого напрямку не рахується в цьому звіті
+        # (у т.ч. переходи в Базу 35 і воронку 65 — інакше вони йшли в обидва звіти)
+        if deal_direction(history, target_day, source_id) != direction_key:
+            continue
+        bucket = deal_bucket(direction_key, source_id, term_text)
+
         moved_to_base_today = moved_to_category_on_day(history, target_day, CAT_BASE)
         # Угоди Чат-бота, створені одразу в 65, рахуються за стадіями 65, а не як перехід у воронку:
         # інакше "Взято, Дозвон" ставились у день створення, а не в день, коли угоду взяли
@@ -845,7 +895,7 @@ def build_report(manager_id: int, target_day: date, direction_key: str):
             continue
 
         if moved_to_rings_today:
-            category_label = preview_bucket
+            category_label = bucket
             add_levels(total_day, {1, 2})
             add_levels(day_region_category_source[region_group][category_label][source_name], {1, 2})
 
@@ -907,17 +957,8 @@ def build_report(manager_id: int, target_day: date, direction_key: str):
             })
             continue
 
-        if direction_key == "instagram":
-            bucket = bucket_from_source_instagram(source_id, term_text)
-            insta_term = instagram_term_segment(term_text) if bucket == "Інстаграм" else ""
-            category_label = f"Інстаграм {insta_term}" if (bucket == "Інстаграм" and insta_term) else bucket
-        else:
-            bucket = bucket_from_source_site(source_id)
-            insta_term = ""
-            category_label = bucket
-
-        if bucket is None:
-            continue
+        insta_term = instagram_term_segment(term_text) if bucket == "Інстаграм" else ""
+        category_label = f"Інстаграм {insta_term}" if insta_term else bucket
 
         # ---------- DAY ----------
         day_levels, day_reason, _, _ = levels_gained_on_day(direction_key, history, target_day, born_in_rings)
