@@ -1,0 +1,2 @@
+/Users/oleksandrischenko/Projects/fgm-report/README.md
+/Users/oleksandrischenko/Projects/fgm-report/requirements.txt
