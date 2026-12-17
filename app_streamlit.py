@@ -4,6 +4,7 @@ import requests
 import streamlit as st
 import streamlit.components.v1 as components
 import time
+from urllib.parse import urlencode
 from datetime import datetime, date, timedelta
 from collections import Counter, defaultdict
 
@@ -93,14 +94,87 @@ CHAT_BOT_SOURCE_ID = "UC_O6X5A5"       # Чат-бот
 def _norm(s: str) -> str:
     return (s or "").strip().casefold()
 
-def b24_get(method: str, params=None) -> dict:
+class BitrixError(RuntimeError):
+    """Помилка Бітрікс24 без URL вебхука: текст безпечно показувати на сторінці."""
+
+B24_MAX_ATTEMPTS = 5
+B24_RETRY_STATUSES = {429, 500, 502, 503, 504}
+
+def _b24_error_hint(status: int, code: str) -> str:
+    code = code.upper()
+    if code == "QUERY_LIMIT_EXCEEDED":
+        return "Забагато запитів до Бітрікс24. Спробуйте ще раз за хвилину."
+    if code == "OPERATION_TIME_LIMIT":
+        return "Вичерпано ліміт часу методу в Бітрікс24. Спробуйте за 10 хвилин."
+    if code == "INSUFFICIENT_SCOPE":
+        return "Вебхуку бракує прав (потрібен доступ до CRM)."
+    if status == 401:
+        return "Бітрікс24 відхилив вебхук. Перевірте WEBHOOK_URL у secrets."
+    if status == 403:
+        return "Бітрікс24 заборонив доступ. Перевірте права вебхука та його власника."
+    if status == 404:
+        return "Метод або адресу не знайдено. Перевірте WEBHOOK_URL у secrets."
+    if status >= 500 or status == 429:
+        return "Бітрікс24 тимчасово недоступний. Спробуйте пізніше."
+    return ""
+
+def _b24_request(method: str, timeout: int = 30, **kwargs) -> dict:
     url = f"{WEBHOOK_URL}{method}"
-    r = requests.get(url, params=params or {}, timeout=30)
-    r.raise_for_status()
-    data = r.json()
-    if "error" in data:
-        raise RuntimeError(f"{data['error']}: {data.get('error_description')}")
-    return data
+    for attempt in range(1, B24_MAX_ATTEMPTS + 1):
+        last = attempt == B24_MAX_ATTEMPTS
+        try:
+            r = requests.request("POST" if "json" in kwargs else "GET", url, timeout=timeout, **kwargs)
+        except (requests.ConnectionError, requests.Timeout) as exc:
+            if last:
+                # from None: у тексті винятку requests є URL із токеном вебхука
+                raise BitrixError(f"{method}: немає зв'язку з Бітрікс24 ({type(exc).__name__}).") from None
+            time.sleep(2 ** (attempt - 1))
+            continue
+
+        try:
+            data = r.json()
+        except ValueError:
+            data = None
+        body = data if isinstance(data, dict) else {}
+        code = str(body.get("error") or "")
+
+        if r.ok and isinstance(data, dict) and "error" not in data:
+            return data
+
+        # OPERATION_TIME_LIMIT знімається лише за ~10 хв, короткі повтори не допоможуть
+        retryable = code.upper() != "OPERATION_TIME_LIMIT" and (
+            r.status_code in B24_RETRY_STATUSES or code.upper() == "QUERY_LIMIT_EXCEEDED"
+        )
+        if retryable and not last:
+            time.sleep(2 ** (attempt - 1))
+            continue
+
+        details = " ".join(x for x in (code, str(body.get("error_description") or "")) if x)
+        hint = _b24_error_hint(r.status_code, code)
+        raise BitrixError(" ".join(x for x in (f"{method}: HTTP {r.status_code}.", hint, details) if x))
+
+def b24_get(method: str, params=None) -> dict:
+    return _b24_request(method, params=params or {})
+
+def b24_batch(method: str, params_list: list[dict]) -> list:
+    """До 50 викликів методу одним HTTP-запитом. Повертає result кожного в тому ж порядку."""
+    cmd = {f"c{i}": f"{method}?{urlencode(p, doseq=True)}" for i, p in enumerate(params_list)}
+    data = _b24_request("batch", timeout=90, json={"halt": 0, "cmd": cmd})
+    body = data.get("result") or {}
+    errors = body.get("result_error") or {}
+    if errors:
+        err = next(iter(errors.values())) if isinstance(errors, dict) else errors[0]
+        err = err if isinstance(err, dict) else {"error": str(err)}
+        code = str(err.get("error") or "")
+        raise BitrixError(" ".join(x for x in (
+            f"{method}:", _b24_error_hint(0, code), code, str(err.get("error_description") or "")
+        ) if x))
+    results = body.get("result") or {}
+    missing = [key for key in cmd if key not in results]
+    if missing:
+        # Не повертаємо неповні дані: звіт мовчки занизив би цифри
+        raise BitrixError(f"{method}: Бітрікс24 повернув неповну відповідь.")
+    return [results[key] for key in cmd]
 
 def parse_dt(value: str):
     if not value:
@@ -551,6 +625,9 @@ def term_text_from_raw(raw, enum_map: dict) -> str:
 # ======================================================
 # FETCH: DEALS + STAGEHISTORY
 # ======================================================
+STAGEHISTORY_PAGE = 50   # розмір сторінки Бітрікс24, фіксований
+STAGEHISTORY_BATCH = 25  # сторінок в одному batch-запиті (максимум 50)
+
 def fetch_deal_ids_with_stage_change_on_day(target_day: date, categories: list[int]) -> list[int]:
     # Беремо угоди за історією стадій, а не за DATE_MODIFY:
     # DATE_MODIFY — дата ОСТАННЬОЇ зміни картки, тож будь-яка пізніша правка
@@ -560,20 +637,29 @@ def fetch_deal_ids_with_stage_change_on_day(target_day: date, categories: list[i
         "entityTypeId": 2,
         "filter[>=CREATED_TIME]": day_start,
         "filter[<CREATED_TIME]": day_end,
-        "select[]": ["OWNER_ID", "CATEGORY_ID"],
-        "start": 0
+        "filter[CATEGORY_ID][]": categories,
+        "order[ID]": "ASC",  # стабільний порядок: за сьогодні записи додаються під час вибірки
+        "select[]": ["ID", "OWNER_ID", "CATEGORY_ID"],
     }
     wanted = set(categories)
     ids = set()
+    start = 0
     while True:
-        data = b24_get("crm.stagehistory.list", params)
-        items = (data.get("result") or {}).get("items", [])
-        for it in items if isinstance(items, list) else []:
-            if int(it.get("CATEGORY_ID", -1)) in wanted:
-                ids.add(int(it.get("OWNER_ID")))
-        if data.get("next") is None:
+        # Сторінок за день бувають сотні: по одній вони впираються в ліміт запитів (503)
+        starts = range(start, start + STAGEHISTORY_PAGE * STAGEHISTORY_BATCH, STAGEHISTORY_PAGE)
+        pages = b24_batch("crm.stagehistory.list", [{**params, "start": n} for n in starts])
+        finished = False
+        for page in pages:
+            items = page.get("items", []) if isinstance(page, dict) else []
+            for it in items:
+                if int(it.get("CATEGORY_ID", -1)) in wanted:
+                    ids.add(int(it.get("OWNER_ID")))
+            if len(items) < STAGEHISTORY_PAGE:
+                finished = True
+                break
+        if finished:
             break
-        params["start"] = data["next"]
+        start = starts[-1] + STAGEHISTORY_PAGE
     return sorted(ids)
 
 def fetch_deals_by_ids(manager_id: int, deal_ids: list[int]):
@@ -1147,7 +1233,11 @@ report_key = f"{manager_id}:{target_day.isoformat()}:{direction_key}"
 if st.button("🔎 Сформувати звіт", type="primary"):
     t0 = time.time()
     with st.spinner("Формую звіт..."):
-        report = build_report(manager_id, target_day, direction_key)
+        try:
+            report = build_report(manager_id, target_day, direction_key)
+        except BitrixError as exc:
+            st.error(f"Не вдалося сформувати звіт. {exc}")
+            st.stop()
     elapsed = time.time() - t0
     st.session_state["report"] = report
     st.session_state["report_key"] = report_key
