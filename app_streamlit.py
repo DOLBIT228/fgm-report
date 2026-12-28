@@ -707,18 +707,21 @@ def enum_id_from_raw(raw) -> str:
 def _name_tokens(text: str) -> frozenset:
     return frozenset(re.findall(r"\w+", _norm(text)))
 
-def resolve_planner_options(user: dict, enum_map: dict) -> tuple[set[str], str]:
-    """Варіанти поля "Менеджер, який запланував консультацію", що відповідають менеджеру.
+@st.cache_data(ttl=3600, show_spinner=False)
+def fetch_bitrix_user_full_name(user_id: int) -> str:
+    """Прізвище та ім'я з профілю Бітрікс24. Порожньо, якщо вебхуку бракує прав (scope user)."""
+    try:
+        data = b24_get("user.get", {"ID": int(user_id)})
+    except BitrixError:
+        return ""
+    result = data.get("result") or []
+    profile = result[0] if isinstance(result, list) and result else {}
+    if not isinstance(profile, dict):
+        return ""
+    return " ".join(str(profile.get(k) or "").strip() for k in ("LAST_NAME", "NAME") if profile.get(k)).strip()
 
-    Можна задати в secrets: USERS.<login>.planner_option_id = 54283 (або список).
-    Інакше шукаємо за ім'ям: "Даніела Джох" == "Джох Даніела" (порядок слів неважливий).
-    Повертає (ID варіантів, статус): "secret", "matched", "not_found" або "ambiguous".
-    """
-    explicit = user.get("planner_option_id")
-    if explicit not in (None, "", []):
-        values = explicit if isinstance(explicit, (list, tuple)) else [explicit]
-        return {str(v).strip() for v in values if str(v).strip()}, "secret"
-    name = _name_tokens(str(user.get("name") or ""))
+def match_planner_options_by_name(name_text: str, enum_map: dict) -> tuple[set[str], str]:
+    name = _name_tokens(name_text)
     if not name:
         return set(), "not_found"
     matches = {
@@ -732,6 +735,26 @@ def resolve_planner_options(user: dict, enum_map: dict) -> tuple[set[str], str]:
     if len(matches) > 1:
         return set(), "ambiguous"
     return matches, "matched"
+
+def resolve_planner_options(user: dict, enum_map: dict, bitrix_full_name: str = "") -> tuple[set[str], str]:
+    """Варіанти поля "Менеджер, який запланував консультацію", що відповідають менеджеру.
+
+    1) USERS.<login>.planner_option_id у secrets (якщо задано вручну);
+    2) повне ім'я з профілю Бітрікс24 (за manager_id);
+    3) ім'я з налаштувань входу.
+    Порядок слів неважливий: "Даніела Джох" == "Джох Даніела".
+    Повертає (ID варіантів, статус): "secret", "matched", "not_found" або "ambiguous".
+    """
+    explicit = user.get("planner_option_id")
+    if explicit not in (None, "", []):
+        values = explicit if isinstance(explicit, (list, tuple)) else [explicit]
+        return {str(v).strip() for v in values if str(v).strip()}, "secret"
+    status = "not_found"
+    for name_text in (bitrix_full_name, str(user.get("name") or "")):
+        options, status = match_planner_options_by_name(name_text, enum_map)
+        if options:
+            return options, status
+    return set(), status
 
 def user_id_from_raw(raw) -> int:
     # Поле типу "Співробітник": ID користувача (буває рядком, числом або списком)
@@ -1059,7 +1082,9 @@ def build_report(manager_id: int, target_day: date, user: dict):
     DYNAMIC_SOURCE_NAMES.update(fetch_source_names())
 
     planner_enum = fetch_deal_userfield_enum_map(PLANNER_FIELD)
-    planner_options, planner_status = resolve_planner_options(user, planner_enum)
+    planner_options, planner_status = resolve_planner_options(
+        user, planner_enum, fetch_bitrix_user_full_name(manager_id)
+    )
     planner_empty_ids = {oid for oid, label in planner_enum.items() if _norm(label) in PLANNER_EMPTY_LABELS}
 
     deal_ids = fetch_deal_ids_with_stage_change_on_day(target_day, categories)
