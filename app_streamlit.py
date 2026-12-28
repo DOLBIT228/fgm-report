@@ -1,5 +1,6 @@
 import hmac
 import html as html_lib
+import re
 import requests
 import streamlit as st
 import streamlit.components.v1 as components
@@ -76,9 +77,11 @@ REGIONS = ["Україна", "Закордон", "Інше"]
 
 # Поле "Менеджер, який запланував консультацію": заповнюється при переході в онлайн/офлайн
 # консультацію і не змінюється, навіть коли відповідальним стає інший співробітник.
-# Можна задати кодом у secrets (PLANNER_FIELD = "UF_CRM_..."), інакше шукаємо за назвою поля.
-PLANNER_FIELD_SECRET = str(get_secret("PLANNER_FIELD", "") or "").strip()
-PLANNER_FIELD_LABEL_KEYWORD = "запланував"
+# Тип поля — список: у угоді лежить ID варіанта (54283 = "Джох Даніела"), а не ID користувача.
+# Не плутати зі схожим полем "Хто запланував:" (UF_CRM_1624460778096).
+PLANNER_FIELD = str(get_secret("PLANNER_FIELD", "") or "").strip() or "UF_CRM_5E3936F03A085"
+# Варіанти списку, що означають "нікого": угода не зараховується за цим полем
+PLANNER_EMPTY_LABELS = {"без запису"}
 
 TERM_FIELD = "UF_CRM_1749123119"              # "Термін" (list)
 PHONE_REGION_FIELD = "UF_CRM_1765791110365"   # "Номер країни" (list)
@@ -693,33 +696,42 @@ def fetch_source_names() -> dict:
         if isinstance(it, dict) and it.get("STATUS_ID")
     }
 
-def _label_text(value) -> str:
-    # Підпис поля приходить рядком або словником {"ua": "...", "ru": "..."}
-    if isinstance(value, dict):
-        return " ".join(str(v) for v in value.values() if v)
-    return str(value or "")
+def enum_id_from_raw(raw) -> str:
+    # Поле-список: ID варіанта (рядок, число або список з одного значення)
+    if isinstance(raw, list):
+        raw = raw[0] if raw else ""
+    if isinstance(raw, dict):
+        raw = raw.get("ID") or raw.get("VALUE") or ""
+    return str(raw or "").strip()
 
-@st.cache_data(ttl=3600, show_spinner=False)
-def detect_planner_field() -> str:
-    """Код поля "Менеджер, який запланував консультацію": з secrets або пошуком за назвою."""
-    if PLANNER_FIELD_SECRET:
-        return PLANNER_FIELD_SECRET
-    start = 0
-    while True:
-        data = b24_get("crm.deal.userfield.list", {"filter[LANG]": "ua", "start": start})
-        fields = data.get("result", []) or []
-        for field in fields:
-            if not isinstance(field, dict):
-                continue
-            labels = " ".join(
-                _label_text(field.get(key))
-                for key in ("EDIT_FORM_LABEL", "LIST_COLUMN_LABEL", "LIST_FILTER_LABEL")
-            )
-            if PLANNER_FIELD_LABEL_KEYWORD in _norm(labels):
-                return str(field.get("FIELD_NAME") or "")
-        if data.get("next") is None or not fields:
-            return ""
-        start = data["next"]
+def _name_tokens(text: str) -> frozenset:
+    return frozenset(re.findall(r"\w+", _norm(text)))
+
+def resolve_planner_options(user: dict, enum_map: dict) -> tuple[set[str], str]:
+    """Варіанти поля "Менеджер, який запланував консультацію", що відповідають менеджеру.
+
+    Можна задати в secrets: USERS.<login>.planner_option_id = 54283 (або список).
+    Інакше шукаємо за ім'ям: "Даніела Джох" == "Джох Даніела" (порядок слів неважливий).
+    Повертає (ID варіантів, статус): "secret", "matched", "not_found" або "ambiguous".
+    """
+    explicit = user.get("planner_option_id")
+    if explicit not in (None, "", []):
+        values = explicit if isinstance(explicit, (list, tuple)) else [explicit]
+        return {str(v).strip() for v in values if str(v).strip()}, "secret"
+    name = _name_tokens(str(user.get("name") or ""))
+    if not name:
+        return set(), "not_found"
+    matches = {
+        option_id for option_id, label in enum_map.items()
+        if _norm(label) not in PLANNER_EMPTY_LABELS
+        and _name_tokens(label)
+        and (name <= _name_tokens(label) or _name_tokens(label) <= name)
+    }
+    if not matches:
+        return set(), "not_found"
+    if len(matches) > 1:
+        return set(), "ambiguous"
+    return matches, "matched"
 
 def user_id_from_raw(raw) -> int:
     # Поле типу "Співробітник": ID користувача (буває рядком, числом або списком)
@@ -777,23 +789,25 @@ def fetch_deal_ids_with_stage_change_on_day(target_day: date, categories: list[i
         start = starts[-1] + STAGEHISTORY_PAGE
     return sorted(ids)
 
-def fetch_deals_by_ids(manager_id: int, deal_ids: list[int], planner_field: str = ""):
-    """Угоди менеджера: де він відповідальний, а також (якщо відоме поле) де він
-    запланував консультацію — відповідальним там уже може бути інший співробітник."""
+def fetch_deals_by_ids(manager_id: int, deal_ids: list[int], planner_options: set[str] = frozenset()):
+    """Угоди менеджера: де він відповідальний, а також де він у полі "Менеджер, який
+    запланував консультацію" — відповідальним там уже може бути інший співробітник."""
     by_id = {}
-    filters = ["ASSIGNED_BY_ID"] + ([planner_field] if planner_field else [])
-    for filter_field in filters:
-        for d in _fetch_deals_by_ids_filtered(filter_field, manager_id, deal_ids, planner_field):
+    queries = [("filter[ASSIGNED_BY_ID]", manager_id)]
+    if planner_options:
+        queries.append((f"filter[{PLANNER_FIELD}][]", sorted(planner_options)))
+    for filter_key, filter_value in queries:
+        for d in _fetch_deals_by_ids_filtered(filter_key, filter_value, deal_ids):
             by_id[int(d.get("ID"))] = d
     return [by_id[k] for k in sorted(by_id)]
 
-def _fetch_deals_by_ids_filtered(filter_field: str, manager_id: int, deal_ids: list[int], planner_field: str):
+def _fetch_deals_by_ids_filtered(filter_key: str, filter_value, deal_ids: list[int]):
     deals = []
     chunk_size = 50
     for i in range(0, len(deal_ids), chunk_size):
         params = {
             "filter[ID][]": deal_ids[i:i + chunk_size],
-            f"filter[{filter_field}]": manager_id,
+            filter_key: filter_value,
             "select[]": [
                 "ID", "TITLE", "STAGE_ID", "CATEGORY_ID", "DATE_MODIFY",
                 "ASSIGNED_BY_ID",
@@ -804,7 +818,8 @@ def _fetch_deals_by_ids_filtered(filter_field: str, manager_id: int, deal_ids: l
                 "UTM_CONTENT",
                 "UTM_TERM",
                 TERM_FIELD, PHONE_REGION_FIELD, BOOKING_METHOD_FIELD,
-            ] + ([planner_field] if planner_field else []),
+                PLANNER_FIELD,
+            ],
             "start": 0
         }
         while True:
@@ -1016,34 +1031,39 @@ def was_in_category_before_day(history_rows, target_day: date, category_id: int)
             return True
     return False
 
-def deal_owner_id(deal: dict, history_rows, target_day: date, planner_field: str) -> int:
+def deal_belongs_to_manager(deal: dict, history_rows, target_day: date, manager_id: int,
+                            planner_options: set[str], planner_empty_ids: set[str]) -> bool:
     """Чий це результат за день.
 
     Якщо в цей день угоду записали на консультацію (перехід у 61/63/41) і заповнене
-    поле "Менеджер, який запланував консультацію" — угода належить йому, навіть якщо
-    відповідальним уже став консультант. Інакше — поточний відповідальний.
+    поле "Менеджер, який запланував консультацію" — угода належить тому, хто в полі,
+    навіть якщо відповідальним уже став консультант. Інакше — поточному відповідальному.
+    Якщо варіант менеджера в полі не визначено — лишаємо стару логіку (відповідальний).
     """
     assigned = user_id_from_raw(deal.get("ASSIGNED_BY_ID"))
-    if not planner_field:
-        return assigned
-    planner = user_id_from_raw(deal.get(planner_field))
-    if planner and any(moved_to_category_on_day(history_rows, target_day, c) for c in CONSULTATION_CATEGORIES):
-        return planner
-    return assigned
+    planner = enum_id_from_raw(deal.get(PLANNER_FIELD))
+    if planner_options and planner and planner not in planner_empty_ids and any(
+        moved_to_category_on_day(history_rows, target_day, c) for c in CONSULTATION_CATEGORIES
+    ):
+        return planner in planner_options
+    return assigned == int(manager_id)
 
 # ======================================================
 # REPORT
 # ======================================================
-def build_report(manager_id: int, target_day: date):
+def build_report(manager_id: int, target_day: date, user: dict):
     """Звіт за день одразу по всіх напрямках: Інстаграм, Сайт, Чат-бот."""
     categories = ALL_CATEGORIES
 
     DYNAMIC_SOURCE_NAMES.clear()
     DYNAMIC_SOURCE_NAMES.update(fetch_source_names())
-    planner_field = detect_planner_field()
+
+    planner_enum = fetch_deal_userfield_enum_map(PLANNER_FIELD)
+    planner_options, planner_status = resolve_planner_options(user, planner_enum)
+    planner_empty_ids = {oid for oid, label in planner_enum.items() if _norm(label) in PLANNER_EMPTY_LABELS}
 
     deal_ids = fetch_deal_ids_with_stage_change_on_day(target_day, categories)
-    deals_day = fetch_deals_by_ids(manager_id, deal_ids, planner_field)
+    deals_day = fetch_deals_by_ids(manager_id, deal_ids, planner_options)
 
     contact_ids = []
     for d in deals_day:
@@ -1123,7 +1143,7 @@ def build_report(manager_id: int, target_day: date):
         history = fetch_stagehistory(deal_id)
 
         # Чия це угода за цей день (запис на консультацію — за полем "хто запланував")
-        if deal_owner_id(d, history, target_day, planner_field) != int(manager_id):
+        if not deal_belongs_to_manager(d, history, target_day, manager_id, planner_options, planner_empty_ids):
             continue
 
         direction_key = deal_direction(history, target_day, source_id)
@@ -1240,7 +1260,8 @@ def build_report(manager_id: int, target_day: date):
         "ignored_no_real_stage_change": ignored_no_real_stage_change,
         "skipped_total": int(sum(skipped.values())),
         "skipped_reasons": dict(skipped),
-        "planner_field": planner_field,
+        "planner_status": planner_status,
+        "planner_labels": sorted(planner_enum.get(oid, oid) for oid in planner_options),
     }
 
     return {
@@ -1385,7 +1406,7 @@ if st.button("🔎 Сформувати звіт", type="primary"):
     t0 = time.time()
     with st.spinner("Формую звіт..."):
         try:
-            report = build_report(manager_id, target_day)
+            report = build_report(manager_id, target_day, user)
         except BitrixError as exc:
             st.error(f"Не вдалося сформувати звіт. {exc}")
             st.stop()
@@ -1408,10 +1429,16 @@ elapsed = st.session_state.get("report_elapsed")
 if elapsed is not None:
     st.success(f"✅ Звіт сформовано за {elapsed:.1f} сек")
 
-if not meta.get("planner_field"):
+planner_status = meta.get("planner_status")
+if planner_status in ("not_found", "ambiguous"):
+    reason = (
+        "не знайдено варіант з вашим ім'ям" if planner_status == "not_found"
+        else "вашому імені відповідає кілька варіантів"
+    )
     st.warning(
-        "Не знайдено поле «Менеджер, який запланував консультацію». Записи, де відповідальним уже "
-        "став інший співробітник, можуть не потрапити у звіт. Додайте код поля в secrets: PLANNER_FIELD."
+        f"У полі «Менеджер, який запланував консультацію» {reason}. Записи, де відповідальним уже "
+        "став консультант, можуть не потрапити у звіт. Попросіть адміністратора вказати ID вашого "
+        "варіанта в secrets: USERS.<логін>.planner_option_id."
     )
 
 # --------------------------------------------------
