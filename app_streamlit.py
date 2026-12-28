@@ -836,13 +836,13 @@ def fetch_deals_by_ids(manager_id: int, deal_ids: list[int], planner_options: se
             by_id[int(d.get("ID"))] = d
     return [by_id[k] for k in sorted(by_id)]
 
-def _fetch_deals_by_ids_filtered(filter_key: str, filter_value, deal_ids: list[int]):
+def _fetch_deals_by_ids_filtered(filter_key, filter_value, deal_ids: list[int]):
     deals = []
     chunk_size = 50
     for i in range(0, len(deal_ids), chunk_size):
         params = {
             "filter[ID][]": deal_ids[i:i + chunk_size],
-            filter_key: filter_value,
+            **({filter_key: filter_value} if filter_key else {}),
             "select[]": [
                 "ID", "TITLE", "STAGE_ID", "CATEGORY_ID", "DATE_MODIFY",
                 "ASSIGNED_BY_ID",
@@ -1083,12 +1083,102 @@ def deal_belongs_to_manager(deal: dict, history_rows, target_day: date, manager_
         return planner in planner_options
     return assigned == int(manager_id)
 
+def explain_not_owner(deal: dict, history_rows, target_day: date, planner_options: set[str],
+                      planner_status: str, planner_empty_ids: set[str], planner_enum: dict) -> str:
+    """Людське пояснення, чому угода зарахована іншому менеджеру."""
+    assigned = user_id_from_raw(deal.get("ASSIGNED_BY_ID"))
+    assigned_name = (fetch_bitrix_user_full_name(assigned) if assigned else "") or f"ID {assigned}"
+    planner = enum_id_from_raw(deal.get(PLANNER_FIELD))
+    planner_label = planner_enum.get(planner, planner) if planner else ""
+    booked_today = any(moved_to_category_on_day(history_rows, target_day, c) for c in CONSULTATION_CATEGORIES)
+
+    if booked_today and planner and planner not in planner_empty_ids and planner_options:
+        return (f"Угоду в цей день записали на консультацію, і в полі «Менеджер, який запланував "
+                f"консультацію» вказано «{planner_label}». Запис зараховано цьому менеджеру. "
+                "Якщо запис ваш — виправте поле в картці і сформуйте звіт ще раз.")
+    if booked_today and not planner_options:
+        return ("Угоду в цей день записали на консультацію, але звіт не зміг знайти вас у списку поля "
+                f"«Менеджер, який запланував консультацію» (статус: {planner_status}). Тому угода "
+                f"рахується за відповідальним — зараз це {assigned_name}. Напишіть адміністратору звіту.")
+    if booked_today:
+        empty = f"«{planner_label}»" if planner_label else "порожнє"
+        return ("Угоду в цей день записали на консультацію, але поле «Менеджер, який запланував "
+                f"консультацію» — {empty}. Тому угода рахується за відповідальним — зараз це "
+                f"{assigned_name}. Заповніть поле своїм ім'ям і сформуйте звіт ще раз.")
+    return (f"Відповідальний за угоду — {assigned_name}, а в цей день її не переводили у воронку "
+            "консультацій (онлайн / офлайн / ВГ), тому зараховується відповідальному.")
+
+def fetch_deal_ids_by_phone(phone: str, limit: int = 10) -> list[int]:
+    digits = re.sub(r"\D", "", phone)
+    variants = {digits, "+" + digits}
+    if len(digits) == 10 and digits.startswith("0"):
+        variants |= {"38" + digits, "+38" + digits}
+    found = b24_get("crm.duplicate.findbycomm", {
+        "entity_type": "CONTACT", "type": "PHONE", "values[]": sorted(variants),
+    }).get("result") or {}
+    contact_ids = found.get("CONTACT", []) if isinstance(found, dict) else []
+    deal_ids = set()
+    for cid in contact_ids[:20]:
+        data = b24_get("crm.deal.list", {
+            "filter[CONTACT_ID]": int(cid), "order[ID]": "DESC", "select[]": ["ID"],
+        })
+        deal_ids.update(int(d["ID"]) for d in data.get("result", []))
+    return sorted(deal_ids, reverse=True)[:limit]
+
+def parse_deal_query(text: str) -> tuple[list[int], str]:
+    """Номер угоди, посилання на картку або телефон -> (ID угод, як шукали)."""
+    text = (text or "").strip()
+    m = re.search(r"/deal/details/(\d+)", text)
+    if m:
+        return [int(m.group(1))], "посилання"
+    digits = re.sub(r"\D", "", text)
+    if not digits:
+        return [], ""
+    if len(digits) >= 9:
+        return fetch_deal_ids_by_phone(digits), "телефон"
+    return [int(digits)], "номер угоди"
+
+def diagnose_deals(deal_ids: list[int], manager_id: int, target_day: date, user: dict) -> list[dict]:
+    results = []
+    active = []
+    for deal_id in deal_ids:
+        history = fetch_stagehistory(deal_id)
+        day_rows = [r for r in history
+                    if (dt := parse_dt(r.get("CREATED_TIME"))) and to_local_date(dt) == target_day
+                    and int(r.get("CATEGORY_ID", -1)) in ALL_CATEGORIES]
+        if not history:
+            results.append({"deal_id": deal_id, "text": "Угоду не знайдено або в неї немає історії стадій."})
+        elif not day_rows:
+            last = max((parse_dt(r.get("CREATED_TIME")) for r in history if parse_dt(r.get("CREATED_TIME"))),
+                       default=None)
+            when = to_local_date(last).strftime("%d.%m.%Y") if last else "—"
+            results.append({"deal_id": deal_id, "text":
+                            f"У цей день угода не змінювала стадію у воронках звіту. Остання зміна стадії: {when}. "
+                            "Якщо запис був сьогодні — перевірте, чи угоду справді перевели у воронку консультацій."})
+        else:
+            active.append(deal_id)
+    if active:
+        trace = {}
+        build_report(manager_id, target_day, user, only_deal_ids=active, trace=trace)
+        for deal_id in active:
+            results.append({"deal_id": deal_id, "text": trace.get(deal_id, "Угоду не вдалося прочитати.")})
+    return sorted(results, key=lambda r: -r["deal_id"])
+
 # ======================================================
 # REPORT
 # ======================================================
-def build_report(manager_id: int, target_day: date, user: dict):
-    """Звіт за день одразу по всіх напрямках: Інстаграм, Сайт, Чат-бот."""
+def build_report(manager_id: int, target_day: date, user: dict, only_deal_ids=None, trace=None):
+    """Звіт за день одразу по всіх напрямках: Інстаграм, Сайт, Чат-бот.
+
+    only_deal_ids + trace — режим перевірки «Чому угоди немає у звіті?»: рахуються лише ці
+    угоди (без фільтра за менеджером), а в trace[deal_id] пишеться, на якому кроці угода
+    випала або що їй зараховано.
+    """
     categories = ALL_CATEGORIES
+
+    def note(deal_id, text):
+        if trace is not None:
+            trace[deal_id] = text
 
     DYNAMIC_SOURCE_NAMES.clear()
     DYNAMIC_SOURCE_NAMES.update(fetch_source_names())
@@ -1099,8 +1189,11 @@ def build_report(manager_id: int, target_day: date, user: dict):
     )
     planner_empty_ids = {oid for oid, label in planner_enum.items() if _norm(label) in PLANNER_EMPTY_LABELS}
 
-    deal_ids = fetch_deal_ids_with_stage_change_on_day(target_day, categories)
-    deals_day = fetch_deals_by_ids(manager_id, deal_ids, planner_options)
+    if only_deal_ids is not None:
+        deals_day = _fetch_deals_by_ids_filtered(None, None, list(only_deal_ids))
+    else:
+        deal_ids = fetch_deal_ids_with_stage_change_on_day(target_day, categories)
+        deals_day = fetch_deals_by_ids(manager_id, deal_ids, planner_options)
 
     contact_ids = []
     for d in deals_day:
@@ -1175,12 +1268,15 @@ def build_report(manager_id: int, target_day: date, user: dict):
 
         # Подвійні у воронці 47 не рахуються в жодному напрямку (там бувають і угоди Чат-бота)
         if stage_now == "C47:UC_DBKQMB":
+            note(deal_id, "Угода у стадії «Подвійні» (воронка Сайт) — такі не рахуються.")
             continue
 
         history = fetch_stagehistory(deal_id)
 
         # Чия це угода за цей день (запис на консультацію — за полем "хто запланував")
         if not deal_belongs_to_manager(d, history, target_day, manager_id, planner_options, planner_empty_ids):
+            note(deal_id, explain_not_owner(d, history, target_day, planner_options, planner_status,
+                                            planner_empty_ids, planner_enum))
             continue
 
         direction_key = deal_direction(history, target_day, source_id)
@@ -1218,6 +1314,8 @@ def build_report(manager_id: int, target_day: date, user: dict):
             add_row(**common, category="База",
                     result="ДЕНЬ: " + ", ".join(LEVEL_NAMES[l] for l in sorted(base_levels)),
                     reason="CATEGORY 35: перехід у воронку База (без розбивки по джерелах та регіонах)")
+            note(deal_id, "Зараховано як «База»: " + ", ".join(LEVEL_NAMES[l] for l in sorted(base_levels))
+                 + ". База показується лише в підсумку, без розбивки по напрямках.")
             continue
 
         if moved_to_rings_today:
@@ -1228,18 +1326,22 @@ def build_report(manager_id: int, target_day: date, user: dict):
             add_row(**common, category=category_label, region_group=region_group,
                     result="ДЕНЬ: Взято, Дозвон",
                     reason="CATEGORY 65: перехід у воронку Каблучки ЦА Ближчим часом")
+            note(deal_id, f"Зараховано: Взято, Дозвон ({DIRECTIONS[direction_key]}, {category_label}, {region_group}).")
             continue
 
         if cat_now == CAT_RINGS_TO_OTHER and not born_in_rings:
             skipped["CATEGORY 65: не було переходу в цю воронку у цей день"] += 1
+            note(deal_id, "Угода зараз у воронці «Каблучки ЦА Ближчим часом», але перейшла туди не в цей день.")
             continue
 
         if cat_now == CAT_BASE:
             skipped["CATEGORY 35: не було переходу в цю воронку у цей день"] += 1
+            note(deal_id, "Угода зараз у воронці «База», але перейшла туди не в цей день.")
             continue
 
         if not has_real_stage_change_on_day(history, target_day):
             ignored_no_real_stage_change += 1
+            note(deal_id, "У цей день не було реальної зміни стадії (лише повтор тієї самої стадії).")
             continue
 
         # SOURCE 35 ("Лендинг 2 за 1 ОФФЕР"):
@@ -1257,6 +1359,8 @@ def build_report(manager_id: int, target_day: date, user: dict):
             add_row(**common, category="База",
                     result="ДЕНЬ: " + ", ".join(LEVEL_NAMES[l] for l in sorted(base_levels)),
                     reason="SOURCE 35: рахуємо як База (без розбивки по джерелах та регіонах)")
+            note(deal_id, "Зараховано як «База» (джерело «Лендинг 2 за 1 ОФФЕР»): "
+                 + ", ".join(LEVEL_NAMES[l] for l in sorted(base_levels)) + ".")
             continue
 
         insta_term = instagram_term_segment(term_text) if bucket == "Інстаграм" else ""
@@ -1273,6 +1377,9 @@ def build_report(manager_id: int, target_day: date, user: dict):
 
         if not day_levels and not online_sale_today:
             skipped[day_reason] += 1
+            note(deal_id, "Угода ваша, але в цей день вона не піднялася на новий рівень "
+                 "(Взято → Дозвон → ЦА → Зацікавлені → Запис): цей рівень уже був зарахований раніше. "
+                 f"Технічна причина: {day_reason}")
             continue
 
         cell = table[region_group][category_label][source_name]
@@ -1297,6 +1404,8 @@ def build_report(manager_id: int, target_day: date, user: dict):
 
         add_row(**common, category=bucket, insta_term=insta_term, region_group=region_group,
                 result="ДЕНЬ: " + ", ".join(result_parts))
+        note(deal_id, "Зараховано: " + ", ".join(result_parts)
+             + f" ({DIRECTIONS[direction_key]}, {category_label}, {region_group}).")
 
     meta = {
         "deals_modified": len(deals_day),
@@ -1457,6 +1566,31 @@ if st.button("🔎 Сформувати звіт", type="primary"):
     st.session_state["report"] = report
     st.session_state["report_key"] = report_key
     st.session_state["report_elapsed"] = elapsed
+
+with st.expander("🔍 Чому угоди немає у звіті?"):
+    st.caption("Введіть номер угоди, посилання на картку або телефон клієнта. "
+               "Перевірка — за обраною вище датою і для вас як менеджера.")
+    q_col, b_col = st.columns([3, 1])
+    with q_col:
+        deal_query = st.text_input("Угода або телефон", key="deal_query", label_visibility="collapsed",
+                                   placeholder="87345, посилання або 380 66 559 9830")
+    with b_col:
+        check_clicked = st.button("Перевірити", use_container_width=True)
+    if check_clicked and deal_query.strip():
+        with st.spinner("Перевіряю угоду..."):
+            try:
+                found_ids, how = parse_deal_query(deal_query)
+                checks = diagnose_deals(found_ids, manager_id, target_day, user) if found_ids else []
+            except BitrixError as exc:
+                st.error(f"Не вдалося перевірити. {exc}")
+                checks, how = None, ""
+        if checks is not None:
+            if not checks:
+                st.warning("Угод за цим запитом не знайдено.")
+            for item in checks:
+                text = item["text"]
+                box = st.success if text.startswith("Зараховано") else st.warning
+                box(f"**[Угода №{item['deal_id']}]({deal_url(item['deal_id'])})** — {text}")
 
 if st.session_state.get("report_key") != report_key or "report" not in st.session_state:
     st.info("Натисніть «Сформувати звіт», щоб завантажити дані.")
