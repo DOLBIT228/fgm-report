@@ -238,6 +238,16 @@ def phone_region_label_from_raw(raw) -> str:
     val = str(raw).strip()
     return PHONE_REGION_ENUM.get(val, "Немає номеру")
 
+def region_from_phone(phone: str) -> str:
+    """Країна за номером телефону: 380… (або 0XXXXXXXXX без коду) -> Україна, інший номер -> Закордон.
+    Порожньо, якщо номера немає."""
+    digits = re.sub(r"\D", "", str(phone or ""))
+    if not digits:
+        return ""
+    if digits.startswith("380") or (len(digits) == 10 and digits.startswith("0")):
+        return "Україна"
+    return "Закордон"
+
 def booking_method_from_raw(raw) -> str:
     # "" якщо пусте (без "Невідомо")
     if raw is None:
@@ -1174,6 +1184,12 @@ def build_report(manager_id: int, target_day: date, user: dict):
             continue
 
         direction_key = deal_direction(history, target_day, source_id)
+        # Чат-бот: якщо менеджер не заповнив країну — визначаємо за кодом номера
+        if direction_key == "chatbot" and region_group == "Інше":
+            phone_region = region_from_phone(phone)
+            if phone_region:
+                region_group = phone_region
+                region_label = f"{phone_region} (за номером)"
         bucket = deal_bucket(direction_key, source_id, term_text)
         status = f"{cat_now}:{stage_now}"
         common = dict(
