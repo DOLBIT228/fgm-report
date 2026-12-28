@@ -1,5 +1,6 @@
 import hmac
 import html as html_lib
+import re
 import requests
 import streamlit as st
 import streamlit.components.v1 as components
@@ -68,6 +69,19 @@ CAT_BASE = 35            # База
 ALL_CATEGORIES = [CAT_CRM_FGM, CAT_SITE, CAT_ONLINE, CAT_OFFLINE, CAT_CHAT_SALES, CAT_VG, CAT_RINGS_TO_OTHER, CAT_BASE]
 
 APPOINTMENT_CATEGORIES = {CAT_ONLINE, CAT_OFFLINE, CAT_VG, CAT_RINGS_TO_OTHER}
+# Воронки консультацій: перехід у них = запис (65 сюди не входить — у неї окрема логіка)
+CONSULTATION_CATEGORIES = {CAT_ONLINE, CAT_OFFLINE, CAT_VG}
+
+DIRECTIONS = {"instagram": "Інстаграм", "site": "Сайт", "chatbot": "Чат-бот"}
+REGIONS = ["Україна", "Закордон", "Інше"]
+
+# Поле "Менеджер, який запланував консультацію": заповнюється при переході в онлайн/офлайн
+# консультацію і не змінюється, навіть коли відповідальним стає інший співробітник.
+# Тип поля — список: у угоді лежить ID варіанта (54283 = "Джох Даніела"), а не ID користувача.
+# Не плутати зі схожим полем "Хто запланував:" (UF_CRM_1624460778096).
+PLANNER_FIELD = str(get_secret("PLANNER_FIELD", "") or "").strip() or "UF_CRM_5E3936F03A085"
+# Варіанти списку, що означають "нікого": угода не зараховується за цим полем
+PLANNER_EMPTY_LABELS = {"без запису"}
 
 TERM_FIELD = "UF_CRM_1749123119"              # "Термін" (list)
 PHONE_REGION_FIELD = "UF_CRM_1765791110365"   # "Номер країни" (list)
@@ -202,13 +216,18 @@ def local_day_bounds(target_day: date) -> tuple[str, str]:
     return start.isoformat(), end.isoformat()
 
 def phone_region_group_from_raw(raw) -> str:
-    # Закордон -> "Закордон", все інше -> "Україна"
+    # Строго за полем "Номер країни". Порожнє поле чи "Немає номеру" -> "Інше":
+    # менеджер має виправити картку, а не отримати автоматичну "Україну".
     if raw is None:
-        return "Україна"
-    if isinstance(raw, list) and raw:
-        raw = raw[0]
+        return "Інше"
+    if isinstance(raw, list):
+        raw = raw[0] if raw else ""
     val = str(raw).strip()
-    return "Закордон" if val == "54067" else "Україна"
+    if val == "54065":
+        return "Україна"
+    if val == "54067":
+        return "Закордон"
+    return "Інше"
 
 def phone_region_label_from_raw(raw) -> str:
     # Для рядка угоди (може бути "Немає номеру")
@@ -242,6 +261,7 @@ def empty_counts():
         "ЦА": 0,
         "Зацікавлені": 0,
         "Запис": 0,
+        "Онлайн-продаж": 0,
         "В дзвінку": 0,
         "В повідомленнях": 0,
         "База": 0,
@@ -364,14 +384,20 @@ def site_level_from_stage(stage_id: str) -> int:
     return SITE_STAGE_TO_LEVEL.get(stage_id, 0)
 
 def level_from_stage(direction_key: str, category_id: int, stage_id: str) -> int:
-    # direction_key: "instagram" або "site"
-    if direction_key == "site":
-        return site_level_from_stage(stage_id)
-
-    # instagram/default
-    # Угоди з інстаграм-джерел (напр. Чат-бот) теж працюють у воронці 47
+    # direction_key: "instagram", "site" або "chatbot"
     if category_id == CAT_SITE:
         return site_level_from_stage(stage_id)
+
+    if direction_key == "site":
+        # Раніше для Сайту бралась лише воронка 47: перехід одразу в консультацію
+        # (без стадії "Запланована консультація") не давав Запису.
+        if category_id == CAT_CHAT_SALES:
+            return 4
+        if category_id in CONSULTATION_CATEGORIES:
+            return 5
+        return 0
+
+    # instagram / chatbot (чат-бот працює і в 47, і в 59)
 
     if category_id == CAT_CRM_FGM:
         if stage_id in UNSUCCESSFUL_IGNORE_59:
@@ -514,14 +540,41 @@ TELEGRAM_SOURCE_NAMES = {
     "5 Діаман в подарунок ТГ",
 }
 
+# Назви джерел, завантажені з Бітрікс24 (crm.status.list): для джерел, яких ще немає
+# у довіднику SOURCE_ID_TO_NAME. Заповнюється в build_report.
+DYNAMIC_SOURCE_NAMES: dict[str, str] = {}
+
+def is_known_source(source_id: str) -> bool:
+    return str(source_id or "").strip() in SOURCE_ID_TO_NAME
+
 def source_name_from_id(source_id: str) -> str:
-    return SOURCE_ID_TO_NAME.get(str(source_id or "").strip(), "")
+    sid = str(source_id or "").strip()
+    return SOURCE_ID_TO_NAME.get(sid) or DYNAMIC_SOURCE_NAMES.get(sid, "")
+
+def _looks_like_site_source(sname: str) -> bool:
+    low = _norm(sname)
+    return "лендинг" in low or "сайт" in low
+
+def classify_new_source_instagram(sname: str):
+    """Джерело, якого ще немає в довіднику. Окремі канали впізнаємо за назвою,
+    усе інше (офери: "Обручки 2027", "Раннє бронювання" тощо) — Інстаграм."""
+    low = _norm(sname)
+    if _looks_like_site_source(sname):
+        return None
+    if "квіз" in low or "лідоген" in low:
+        return "Лідогенерація"
+    if "телеграм" in low or low.endswith(" тг") or " тг " in f" {low} ":
+        return "Телеграм"
+    return "Інстаграм"
 
 def bucket_from_source_instagram(source_id: str, term_text: str) -> str:
     sname = source_name_from_id(source_id)
     # Джерела сайту рахуються тільки в напрямку "Сайт"
     if sname in ("Лендинг", "Каталог (Сайт)") or sname in LANDING_SOURCE_NAMES:
         return None
+    # Конструктор — окрема категорія, без поділу на Ближчий час / Майбутнє
+    if sname == "Конструктор":
+        return "Конструктор"
     if sname in INSTAGRAM_SOURCE_NAMES:
         return "Інстаграм"
     if sname == "Чат-бот":
@@ -530,6 +583,8 @@ def bucket_from_source_instagram(source_id: str, term_text: str) -> str:
         return "Лідогенерація"
     if sname in TELEGRAM_SOURCE_NAMES:
         return "Телеграм"
+    if str(source_id or "").strip() and not is_known_source(source_id):
+        return classify_new_source_instagram(sname)
     return "Інше"
 
 def bucket_from_source_site(source_id: str) -> str:
@@ -542,6 +597,9 @@ def bucket_from_source_site(source_id: str) -> str:
         return "Каталог"
     # ✅ всі інші "лендинги" -> bucket "Лендинг"
     if sname in LANDING_SOURCE_NAMES:
+        return "Лендинг"
+    # Новий лендинг, якого ще немає в довіднику
+    if str(source_id or "").strip() and not is_known_source(source_id) and _looks_like_site_source(sname):
         return "Лендинг"
     return None
 
@@ -569,6 +627,9 @@ def work_funnel_on_day(history_rows, target_day: date):
     return last_cat
 
 def deal_direction(history_rows, target_day: date, source_id: str) -> str:
+    # Чат-бот — окремий напрямок, у якій би воронці (47, 59, 65) його не опрацьовували
+    if str(source_id or "").strip() == CHAT_BOT_SOURCE_ID:
+        return "chatbot"
     cat = work_funnel_on_day(history_rows, target_day)
     if cat is not None:
         return WORK_FUNNEL_DIRECTION[cat]
@@ -576,10 +637,10 @@ def deal_direction(history_rows, target_day: date, source_id: str) -> str:
     return "site" if bucket_from_source_site(source_id) else "instagram"
 
 def deal_bucket(direction_key: str, source_id: str, term_text: str) -> str:
+    if direction_key == "chatbot":
+        return "Чат-бот"
     if direction_key == "site":
-        if bucket_from_source_site(source_id):
-            return bucket_from_source_site(source_id)
-        return "Чат-бот" if source_id == CHAT_BOT_SOURCE_ID else "Інше"
+        return bucket_from_source_site(source_id) or "Інше"
     return bucket_from_source_instagram(source_id, term_text) or "Інше"
 
 def instagram_term_segment(term_text: str) -> str:
@@ -622,6 +683,95 @@ def term_text_from_raw(raw, enum_map: dict) -> str:
         return ""
     return enum_map.get(s, s)
 
+@st.cache_data(ttl=3600, show_spinner=False)
+def fetch_source_names() -> dict:
+    """Усі джерела з Бітрікс24: ID -> назва (щоб нові джерела мали назву, а не код)."""
+    try:
+        data = b24_get("crm.status.list", {"filter[ENTITY_ID]": "SOURCE"})
+    except BitrixError:
+        return {}
+    return {
+        str(it.get("STATUS_ID") or "").strip(): str(it.get("NAME") or "").strip()
+        for it in data.get("result", []) or []
+        if isinstance(it, dict) and it.get("STATUS_ID")
+    }
+
+def enum_id_from_raw(raw) -> str:
+    # Поле-список: ID варіанта (рядок, число або список з одного значення)
+    if isinstance(raw, list):
+        raw = raw[0] if raw else ""
+    if isinstance(raw, dict):
+        raw = raw.get("ID") or raw.get("VALUE") or ""
+    return str(raw or "").strip()
+
+def _name_tokens(text: str) -> frozenset:
+    return frozenset(re.findall(r"\w+", _norm(text)))
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def fetch_bitrix_user_full_name(user_id: int) -> str:
+    """Прізвище та ім'я з профілю Бітрікс24. Порожньо, якщо вебхуку бракує прав (scope user)."""
+    try:
+        data = b24_get("user.get", {"ID": int(user_id)})
+    except BitrixError:
+        return ""
+    result = data.get("result") or []
+    profile = result[0] if isinstance(result, list) and result else {}
+    if not isinstance(profile, dict):
+        return ""
+    return " ".join(str(profile.get(k) or "").strip() for k in ("LAST_NAME", "NAME") if profile.get(k)).strip()
+
+def match_planner_options_by_name(name_text: str, enum_map: dict) -> tuple[set[str], str]:
+    name = _name_tokens(name_text)
+    if not name:
+        return set(), "not_found"
+    matches = {
+        option_id for option_id, label in enum_map.items()
+        if _norm(label) not in PLANNER_EMPTY_LABELS
+        and _name_tokens(label)
+        and (name <= _name_tokens(label) or _name_tokens(label) <= name)
+    }
+    if not matches:
+        return set(), "not_found"
+    if len(matches) > 1:
+        return set(), "ambiguous"
+    return matches, "matched"
+
+def resolve_planner_options(user: dict, enum_map: dict, bitrix_full_name: str = "") -> tuple[set[str], str]:
+    """Варіанти поля "Менеджер, який запланував консультацію", що відповідають менеджеру.
+
+    1) USERS.<login>.planner_option_id у secrets (якщо задано вручну);
+    2) повне ім'я з профілю Бітрікс24 (за manager_id);
+    3) ім'я з налаштувань входу.
+    Порядок слів неважливий: "Даніела Джох" == "Джох Даніела".
+    Повертає (ID варіантів, статус): "secret", "matched", "not_found" або "ambiguous".
+    """
+    explicit = user.get("planner_option_id")
+    if explicit not in (None, "", []):
+        values = explicit if isinstance(explicit, (list, tuple)) else [explicit]
+        return {str(v).strip() for v in values if str(v).strip()}, "secret"
+    status = "not_found"
+    for name_text in (bitrix_full_name, str(user.get("name") or "")):
+        options, status = match_planner_options_by_name(name_text, enum_map)
+        if options:
+            return options, status
+    return set(), status
+
+def user_id_from_raw(raw) -> int:
+    # Поле типу "Співробітник": ID користувача (буває рядком, числом або списком)
+    if isinstance(raw, list):
+        raw = raw[0] if raw else None
+    try:
+        return int(str(raw).strip())
+    except (TypeError, ValueError):
+        return 0
+
+def bitrix_portal_url() -> str:
+    # https://<портал>/rest/<user>/<token>/ -> https://<портал>
+    return WEBHOOK_URL.split("/rest/")[0].rstrip("/")
+
+def deal_url(deal_id: int) -> str:
+    return f"{bitrix_portal_url()}/crm/deal/details/{int(deal_id)}/"
+
 # ======================================================
 # FETCH: DEALS + STAGEHISTORY
 # ======================================================
@@ -662,15 +812,28 @@ def fetch_deal_ids_with_stage_change_on_day(target_day: date, categories: list[i
         start = starts[-1] + STAGEHISTORY_PAGE
     return sorted(ids)
 
-def fetch_deals_by_ids(manager_id: int, deal_ids: list[int]):
+def fetch_deals_by_ids(manager_id: int, deal_ids: list[int], planner_options: set[str] = frozenset()):
+    """Угоди менеджера: де він відповідальний, а також де він у полі "Менеджер, який
+    запланував консультацію" — відповідальним там уже може бути інший співробітник."""
+    by_id = {}
+    queries = [("filter[ASSIGNED_BY_ID]", manager_id)]
+    if planner_options:
+        queries.append((f"filter[{PLANNER_FIELD}][]", sorted(planner_options)))
+    for filter_key, filter_value in queries:
+        for d in _fetch_deals_by_ids_filtered(filter_key, filter_value, deal_ids):
+            by_id[int(d.get("ID"))] = d
+    return [by_id[k] for k in sorted(by_id)]
+
+def _fetch_deals_by_ids_filtered(filter_key: str, filter_value, deal_ids: list[int]):
     deals = []
     chunk_size = 50
     for i in range(0, len(deal_ids), chunk_size):
         params = {
             "filter[ID][]": deal_ids[i:i + chunk_size],
-            "filter[ASSIGNED_BY_ID]": manager_id,
+            filter_key: filter_value,
             "select[]": [
                 "ID", "TITLE", "STAGE_ID", "CATEGORY_ID", "DATE_MODIFY",
+                "ASSIGNED_BY_ID",
                 "CONTACT_ID", "SOURCE_ID",
                 "UTM_SOURCE",
                 "UTM_MEDIUM",
@@ -678,6 +841,7 @@ def fetch_deals_by_ids(manager_id: int, deal_ids: list[int]):
                 "UTM_CONTENT",
                 "UTM_TERM",
                 TERM_FIELD, PHONE_REGION_FIELD, BOOKING_METHOD_FIELD,
+                PLANNER_FIELD,
             ],
             "start": 0
         }
@@ -880,14 +1044,51 @@ def moved_to_category_on_day(history_rows, target_day: date, category_id: int) -
 
     return False
 
+def was_in_category_before_day(history_rows, target_day: date, category_id: int) -> bool:
+    for row in history_rows:
+        dt = parse_dt(row.get("CREATED_TIME"))
+        if not dt:
+            continue
+        d = to_local_date(dt)
+        if d is not None and d < target_day and int(row.get("CATEGORY_ID", -1)) == category_id:
+            return True
+    return False
+
+def deal_belongs_to_manager(deal: dict, history_rows, target_day: date, manager_id: int,
+                            planner_options: set[str], planner_empty_ids: set[str]) -> bool:
+    """Чий це результат за день.
+
+    Якщо в цей день угоду записали на консультацію (перехід у 61/63/41) і заповнене
+    поле "Менеджер, який запланував консультацію" — угода належить тому, хто в полі,
+    навіть якщо відповідальним уже став консультант. Інакше — поточному відповідальному.
+    Якщо варіант менеджера в полі не визначено — лишаємо стару логіку (відповідальний).
+    """
+    assigned = user_id_from_raw(deal.get("ASSIGNED_BY_ID"))
+    planner = enum_id_from_raw(deal.get(PLANNER_FIELD))
+    if planner_options and planner and planner not in planner_empty_ids and any(
+        moved_to_category_on_day(history_rows, target_day, c) for c in CONSULTATION_CATEGORIES
+    ):
+        return planner in planner_options
+    return assigned == int(manager_id)
+
 # ======================================================
 # REPORT
 # ======================================================
-def build_report(manager_id: int, target_day: date, direction_key: str):
+def build_report(manager_id: int, target_day: date, user: dict):
+    """Звіт за день одразу по всіх напрямках: Інстаграм, Сайт, Чат-бот."""
     categories = ALL_CATEGORIES
 
+    DYNAMIC_SOURCE_NAMES.clear()
+    DYNAMIC_SOURCE_NAMES.update(fetch_source_names())
+
+    planner_enum = fetch_deal_userfield_enum_map(PLANNER_FIELD)
+    planner_options, planner_status = resolve_planner_options(
+        user, planner_enum, fetch_bitrix_user_full_name(manager_id)
+    )
+    planner_empty_ids = {oid for oid, label in planner_enum.items() if _norm(label) in PLANNER_EMPTY_LABELS}
+
     deal_ids = fetch_deal_ids_with_stage_change_on_day(target_day, categories)
-    deals_day = fetch_deals_by_ids(manager_id, deal_ids)
+    deals_day = fetch_deals_by_ids(manager_id, deal_ids, planner_options)
 
     contact_ids = []
     for d in deals_day:
@@ -898,13 +1099,37 @@ def build_report(manager_id: int, target_day: date, direction_key: str):
 
     term_enum_map = fetch_deal_userfield_enum_map(TERM_FIELD)
 
-    total_day = empty_counts()
-    # region -> category_label -> source_name -> counts
-    day_region_category_source = defaultdict(lambda: defaultdict(lambda: defaultdict(empty_counts)))
+    totals = {key: empty_counts() for key in DIRECTIONS}
+    # direction -> region -> category_label -> source_name -> counts
+    tables = {key: defaultdict(lambda: defaultdict(lambda: defaultdict(empty_counts))) for key in DIRECTIONS}
 
     ignored_no_real_stage_change = 0
     skipped = Counter()
     rows = []
+    no_region_deals = []          # враховані угоди без країни: менеджер має виправити поле
+    new_sources = {}              # source_id -> {"name", "direction", "category", "deals"}
+
+    def add_row(**values):
+        row = {
+            "Угода №": values["deal_id"],
+            "Посилання": deal_url(values["deal_id"]),
+            "Напрямок": DIRECTIONS[values["direction_key"]],
+            "Номер телефона": values["phone"],
+            "Назва картки": values["title"],
+            "Поточний статус": values["status"],
+            "Джерело (ID)": values["source_id"],
+            "Джерело": values["source_name"],
+            "Термін": values["term_text"],
+            "Країна номера": values["region_label"],
+            "Категорія": values["category"],
+            "Інстаграм сегмент": values.get("insta_term", ""),
+            "Спосіб запису": values["booking_method"],
+            "Результат": values["result"],
+            "Причина / коментар": values.get("reason", ""),
+        }
+        rows.append(row)
+        if values.get("region_group") == "Інше":
+            no_region_deals.append(row)
 
     for d in deals_day:
         deal_id = int(d.get("ID"))
@@ -942,11 +1167,20 @@ def build_report(manager_id: int, target_day: date, direction_key: str):
 
         history = fetch_stagehistory(deal_id)
 
-        # Угода з іншого напрямку не рахується в цьому звіті
-        # (у т.ч. переходи в Базу 35 і воронку 65 — інакше вони йшли в обидва звіти)
-        if deal_direction(history, target_day, source_id) != direction_key:
+        # Чия це угода за цей день (запис на консультацію — за полем "хто запланував")
+        if not deal_belongs_to_manager(d, history, target_day, manager_id, planner_options, planner_empty_ids):
             continue
+
+        direction_key = deal_direction(history, target_day, source_id)
         bucket = deal_bucket(direction_key, source_id, term_text)
+        status = f"{cat_now}:{stage_now}"
+        common = dict(
+            deal_id=deal_id, direction_key=direction_key, phone=phone, title=title, status=status,
+            source_id=source_id, source_name=source_name, term_text=term_text,
+            region_label=region_label, booking_method=booking_method,
+        )
+        total = totals[direction_key]
+        table = tables[direction_key]
 
         moved_to_base_today = moved_to_category_on_day(history, target_day, CAT_BASE)
         # Угоди Чат-бота, створені одразу в 65, рахуються за стадіями 65, а не як перехід у воронку:
@@ -959,47 +1193,23 @@ def build_report(manager_id: int, target_day: date, direction_key: str):
             base_max_level = max(3, min(max_today, 4))  # мінімум до ЦА, максимум до Зацікавлені
             base_levels = set(range(1, base_max_level + 1))
 
-            add_levels(total_day, base_levels)
+            add_levels(total, base_levels)
             # Спосіб запису не рахуємо: База обмежена рівнем "Зацікавлені", Запису тут немає
-            total_day["База"] += 1
+            total["База"] += 1
 
-            rows.append({
-                "Угода №": deal_id,
-                "Номер телефона": phone,
-                "Назва картки": title,
-                "Поточний статус": f"{cat_now}:{stage_now}",
-                "Джерело (ID)": source_id,
-                "Джерело": source_name,
-                "Термін": term_text,
-                "Країна номера": region_label,
-                "Категорія": "База",
-                "Інстаграм сегмент": "",
-                "Спосіб запису": booking_method,
-                "Результат": "ДЕНЬ: " + ", ".join(LEVEL_NAMES[l] for l in sorted(base_levels)),
-                "Причина / коментар": "CATEGORY 35: перехід у воронку База (без розбивки по джерелах та регіонах)",
-            })
+            add_row(**common, category="База",
+                    result="ДЕНЬ: " + ", ".join(LEVEL_NAMES[l] for l in sorted(base_levels)),
+                    reason="CATEGORY 35: перехід у воронку База (без розбивки по джерелах та регіонах)")
             continue
 
         if moved_to_rings_today:
             category_label = bucket
-            add_levels(total_day, {1, 2})
-            add_levels(day_region_category_source[region_group][category_label][source_name], {1, 2})
+            add_levels(total, {1, 2})
+            add_levels(table[region_group][category_label][source_name], {1, 2})
 
-            rows.append({
-                "Угода №": deal_id,
-                "Номер телефона": phone,
-                "Назва картки": title,
-                "Поточний статус": f"{cat_now}:{stage_now}",
-                "Джерело (ID)": source_id,
-                "Джерело": source_name,
-                "Термін": term_text,
-                "Країна номера": region_label,
-                "Категорія": category_label,
-                "Інстаграм сегмент": "",
-                "Спосіб запису": booking_method,
-                "Результат": "ДЕНЬ: Взято, Дозвон",
-                "Причина / коментар": "CATEGORY 65: перехід у воронку Каблучки ЦА Ближчим часом",
-            })
+            add_row(**common, category=category_label, region_group=region_group,
+                    result="ДЕНЬ: Взято, Дозвон",
+                    reason="CATEGORY 65: перехід у воронку Каблучки ЦА Ближчим часом")
             continue
 
         if cat_now == CAT_RINGS_TO_OTHER and not born_in_rings:
@@ -1022,25 +1232,13 @@ def build_report(manager_id: int, target_day: date, direction_key: str):
             base_max_level = max(3, min(max_today, 4))  # мінімум до ЦА, максимум до Зацікавлені
             base_levels = set(range(1, base_max_level + 1))
 
-            add_levels(total_day, base_levels)
+            add_levels(total, base_levels)
             # Спосіб запису не рахуємо: База обмежена рівнем "Зацікавлені", Запису тут немає
-            total_day["База"] += 1
+            total["База"] += 1
 
-            rows.append({
-                "Угода №": deal_id,
-                "Номер телефона": phone,
-                "Назва картки": title,
-                "Поточний статус": f"{cat_now}:{stage_now}",
-                "Джерело (ID)": source_id,
-                "Джерело": source_name,
-                "Термін": term_text,
-                "Країна номера": region_label,
-                "Категорія": "База",
-                "Інстаграм сегмент": "",
-                "Спосіб запису": booking_method,
-                "Результат": "ДЕНЬ: " + ", ".join(LEVEL_NAMES[l] for l in sorted(base_levels)),
-                "Причина / коментар": "SOURCE 35: рахуємо як База (без розбивки по джерелах та регіонах)",
-            })
+            add_row(**common, category="База",
+                    result="ДЕНЬ: " + ", ".join(LEVEL_NAMES[l] for l in sorted(base_levels)),
+                    reason="SOURCE 35: рахуємо як База (без розбивки по джерелах та регіонах)")
             continue
 
         insta_term = instagram_term_segment(term_text) if bucket == "Інстаграм" else ""
@@ -1048,48 +1246,57 @@ def build_report(manager_id: int, target_day: date, direction_key: str):
 
         # ---------- DAY ----------
         day_levels, day_reason, _, _ = levels_gained_on_day(direction_key, history, target_day, born_in_rings)
+        # Онлайн-продаж: угода перейшла в "Продаж в переписці" (57) — окремо від Запису.
+        # Рахуємо навіть якщо рівень не виріс (угода вже була "Зацікавлені").
+        online_sale_today = (
+            moved_to_category_on_day(history, target_day, CAT_CHAT_SALES)
+            and not was_in_category_before_day(history, target_day, CAT_CHAT_SALES)
+        )
 
-        counted_to = ""
-        reason_text = ""
-
-        if day_levels:
-            add_levels(total_day, day_levels)
-            if 5 in day_levels:
-                add_booking(total_day, booking_method)
-
-            add_levels(day_region_category_source[region_group][category_label][source_name], day_levels)
-            if 5 in day_levels:
-                add_booking(day_region_category_source[region_group][category_label][source_name], booking_method)
-
-            counted_to = "ДЕНЬ: " + ", ".join(LEVEL_NAMES[l] for l in sorted(day_levels))
-        else:
+        if not day_levels and not online_sale_today:
             skipped[day_reason] += 1
             continue
 
-        rows.append({
-            "Угода №": deal_id,
-            "Номер телефона": phone,
-            "Назва картки": title,
-            "Поточний статус": f"{cat_now}:{stage_now}",
-            "Джерело (ID)": source_id,
-            "Джерело": source_name,
-            "Термін": term_text,
-            "Країна номера": region_label,
-            "Категорія": bucket,
-            "Інстаграм сегмент": insta_term,
-            "Спосіб запису": booking_method,
-            "Результат": counted_to,
-            "Причина / коментар": reason_text,
-        })
+        cell = table[region_group][category_label][source_name]
+        add_levels(total, day_levels)
+        add_levels(cell, day_levels)
+        if 5 in day_levels:
+            add_booking(total, booking_method)
+            add_booking(cell, booking_method)
+        if online_sale_today:
+            total["Онлайн-продаж"] += 1
+            cell["Онлайн-продаж"] += 1
+
+        result_parts = [LEVEL_NAMES[l] for l in sorted(day_levels)]
+        if online_sale_today:
+            result_parts.append("Онлайн-продаж")
+
+        if source_id and not is_known_source(source_id):
+            info = new_sources.setdefault(source_id, {
+                "name": source_name, "direction": DIRECTIONS[direction_key], "category": bucket, "deals": 0,
+            })
+            info["deals"] += 1
+
+        add_row(**common, category=bucket, insta_term=insta_term, region_group=region_group,
+                result="ДЕНЬ: " + ", ".join(result_parts))
 
     meta = {
         "deals_modified": len(deals_day),
         "ignored_no_real_stage_change": ignored_no_real_stage_change,
         "skipped_total": int(sum(skipped.values())),
         "skipped_reasons": dict(skipped),
+        "planner_status": planner_status,
+        "planner_labels": sorted(planner_enum.get(oid, oid) for oid in planner_options),
     }
 
-    return (total_day, day_region_category_source, rows, meta)
+    return {
+        "totals": totals,
+        "tables": tables,
+        "rows": rows,
+        "no_region_deals": no_region_deals,
+        "new_sources": new_sources,
+        "meta": meta,
+    }
 
 # ======================================================
 # AUTH
@@ -1117,6 +1324,10 @@ def auth_block():
 # ======================================================
 # UI HELPERS
 # ======================================================
+TABLE_METRICS = ["Взято", "Дозвон", "ЦА", "Зацікавлені", "Запис", "Онлайн-продаж", "В дзвінку", "В повідомленнях"]
+SUMMARY_METRICS = TABLE_METRICS + ["База"]
+CELL = "border:1px solid #ddd; padding:8px;"
+
 def grouped_region_table(region_data: dict):
     out = []
     for category_label in sorted(region_data.keys(), key=lambda x: str(x)):
@@ -1130,13 +1341,7 @@ def grouped_region_table(region_data: dict):
             out.append({
                 "Категорія": category_label if first else "",
                 "Джерело": source_name,
-                "Взято": counts.get("Взято", 0),
-                "Дозвон": counts.get("Дозвон", 0),
-                "ЦА": counts.get("ЦА", 0),
-                "Зацікавлені": counts.get("Зацікавлені", 0),
-                "Запис": counts.get("Запис", 0),
-                "В дзвінку": counts.get("В дзвінку", 0),
-                "В повідомленнях": counts.get("В повідомленнях", 0),
+                **{key: counts.get(key, 0) for key in TABLE_METRICS},
             })
             first = False
 
@@ -1144,15 +1349,23 @@ def grouped_region_table(region_data: dict):
             out.append({
                 "Категорія": "",
                 "Джерело": "Разом по категорії",
-                "Взято": category_totals.get("Взято", 0),
-                "Дозвон": category_totals.get("Дозвон", 0),
-                "ЦА": category_totals.get("ЦА", 0),
-                "Зацікавлені": category_totals.get("Зацікавлені", 0),
-                "Запис": category_totals.get("Запис", 0),
-                "В дзвінку": category_totals.get("В дзвінку", 0),
-                "В повідомленнях": category_totals.get("В повідомленнях", 0),
+                **{key: category_totals.get(key, 0) for key in TABLE_METRICS},
             })
     return out
+
+def render_html_table(headers: list[str], rows: list[list], bold_rows: set[int] = frozenset()):
+    html = ["<table style='width:100%; border-collapse:collapse;'>", "<thead><tr>"]
+    for h in headers:
+        html.append(f"<th style='{CELL} text-align:left;'>{html_lib.escape(str(h))}</th>")
+    html.append("</tr></thead><tbody>")
+    for index, row in enumerate(rows):
+        weight = " font-weight:600;" if index in bold_rows else ""
+        html.append("<tr>")
+        for value in row:
+            html.append(f"<td style='{CELL}{weight}'>{html_lib.escape(str(value))}</td>")
+        html.append("</tr>")
+    html.append("</tbody></table>")
+    st.markdown("".join(html), unsafe_allow_html=True)
 
 def render_grouped_region_table(region_data: dict):
     rows = grouped_region_table(region_data)
@@ -1160,42 +1373,36 @@ def render_grouped_region_table(region_data: dict):
         st.info("Немає даних за обраний день.")
         return
 
-    headers = [
-        "Категорія", "Джерело", "Взято", "Дозвон", "ЦА",
-        "Зацікавлені", "Запис", "В дзвінку", "В повідомленнях"
-    ]
-
-    html = [
-        "<table style='width:100%; border-collapse:collapse;'>",
-        "<thead><tr>",
-    ]
+    headers = ["Категорія", "Джерело"] + TABLE_METRICS
+    html = ["<table style='width:100%; border-collapse:collapse;'>", "<thead><tr>"]
     for h in headers:
-        html.append(
-            f"<th style='border:1px solid #ddd; padding:8px; text-align:left;'>{h}</th>"
-        )
+        html.append(f"<th style='{CELL} text-align:left;'>{h}</th>")
     html.append("</tr></thead><tbody>")
 
     for r in rows:
-        is_category_total = r.get("Джерело") == "Разом по категорії"
         html.append("<tr>")
-
-        if is_category_total:
-            html.append(
-                "<td colspan='2' style='border:1px solid #ddd; padding:8px; font-weight:600;'>"
-                "Разом по категорії"
-                "</td>"
-            )
+        if r.get("Джерело") == "Разом по категорії":
+            html.append(f"<td colspan='2' style='{CELL} font-weight:600;'>Разом по категорії</td>")
         else:
-            html.append(f"<td style='border:1px solid #ddd; padding:8px;'>{html_lib.escape(str(r.get('Категорія', '')))}</td>")
-            html.append(f"<td style='border:1px solid #ddd; padding:8px;'>{html_lib.escape(str(r.get('Джерело', '')))}</td>")
-
-        for key in ["Взято", "Дозвон", "ЦА", "Зацікавлені", "Запис", "В дзвінку", "В повідомленнях"]:
-            html.append(f"<td style='border:1px solid #ddd; padding:8px;'>{html_lib.escape(str(r.get(key, 0)))}</td>")
-
+            html.append(f"<td style='{CELL}'>{html_lib.escape(str(r.get('Категорія', '')))}</td>")
+            html.append(f"<td style='{CELL}'>{html_lib.escape(str(r.get('Джерело', '')))}</td>")
+        for key in TABLE_METRICS:
+            html.append(f"<td style='{CELL}'>{html_lib.escape(str(r.get(key, 0)))}</td>")
         html.append("</tr>")
 
     html.append("</tbody></table>")
     st.markdown("".join(html), unsafe_allow_html=True)
+
+def render_summary_table(totals: dict):
+    grand = empty_counts()
+    rows = []
+    for key, label in DIRECTIONS.items():
+        counts = totals.get(key, empty_counts())
+        for metric in grand:
+            grand[metric] += counts.get(metric, 0)
+        rows.append([label] + [counts.get(m, 0) for m in SUMMARY_METRICS])
+    rows.append(["Разом"] + [grand.get(m, 0) for m in SUMMARY_METRICS])
+    render_html_table(["Напрямок"] + SUMMARY_METRICS, rows, bold_rows={len(rows) - 1})
 
 # ======================================================
 # UI
@@ -1210,31 +1417,21 @@ if not user:
 manager_id = int(user["manager_id"])
 manager_name = user.get("name", "Менеджер")
 
-cols = st.columns([2, 2, 2, 4])
+cols = st.columns([2, 2, 6])
 with cols[0]:
     st.metric("Менеджер", manager_name)
 with cols[1]:
     target_day = st.date_input("Дата звіту", value=date.today())
 with cols[2]:
-    # ✅ ВИПАДАЮЧИЙ СПИСОК
-    direction_ui = st.selectbox(
-        "Напрямок",
-        ["Інстаграм (CRM FGM)", "Сайт (воронка 47)"],
-        index=0
-    )
-with cols[3]:
-    st.caption("Звіт рахує лише реальні зміни статусів.")
+    st.caption("Звіт рахує лише реальні зміни статусів. Інстаграм, Сайт і Чат-бот — на одній сторінці.")
 
-direction_key = "instagram" if direction_ui.startswith("Інстаграм") else "site"
-
-# ✅ Ключ звіту має включати напрямок
-report_key = f"{manager_id}:{target_day.isoformat()}:{direction_key}"
+report_key = f"v2:{manager_id}:{target_day.isoformat()}"
 
 if st.button("🔎 Сформувати звіт", type="primary"):
     t0 = time.time()
     with st.spinner("Формую звіт..."):
         try:
-            report = build_report(manager_id, target_day, direction_key)
+            report = build_report(manager_id, target_day, user)
         except BitrixError as exc:
             st.error(f"Не вдалося сформувати звіт. {exc}")
             st.stop()
@@ -1247,52 +1444,98 @@ if st.session_state.get("report_key") != report_key or "report" not in st.sessio
     st.info("Натисніть «Сформувати звіт», щоб завантажити дані.")
     st.stop()
 
-(total_day, day_region_category_source, rows, meta) = st.session_state["report"]
+report = st.session_state["report"]
+totals = report["totals"]
+tables = report["tables"]
+rows = report["rows"]
+meta = report["meta"]
 
 elapsed = st.session_state.get("report_elapsed")
 if elapsed is not None:
     st.success(f"✅ Звіт сформовано за {elapsed:.1f} сек")
 
+planner_status = meta.get("planner_status")
+if planner_status in ("not_found", "ambiguous"):
+    reason = (
+        "не знайдено варіант з вашим ім'ям" if planner_status == "not_found"
+        else "вашому імені відповідає кілька варіантів"
+    )
+    st.warning(
+        f"У полі «Менеджер, який запланував консультацію» {reason}. Записи, де відповідальним уже "
+        "став консультант, можуть не потрапити у звіт. Попросіть адміністратора вказати ID вашого "
+        "варіанта в secrets: USERS.<логін>.planner_option_id."
+    )
+
 # --------------------------------------------------
-# TOP TOTALS
+# ПОПЕРЕДЖЕННЯ: КРАЇНА НЕ ЗАПОВНЕНА
+# --------------------------------------------------
+no_region = report["no_region_deals"]
+if no_region:
+    st.warning(
+        f"⚠️ У {len(no_region)} угод не вказана країна номера (або «Немає номеру») — вони в групі «Інше». "
+        "Виправте поле «Номер країни» в картці та сформуйте звіт ще раз."
+    )
+    for r in no_region:
+        st.markdown(
+            f"- [Угода №{r['Угода №']}]({r['Посилання']}) — {html_lib.escape(str(r['Назва картки']))} "
+            f"({r['Напрямок']}, {r['Категорія']})"
+        )
+
+# --------------------------------------------------
+# ПОПЕРЕДЖЕННЯ: НОВІ ДЖЕРЕЛА
+# --------------------------------------------------
+new_sources = report["new_sources"]
+if new_sources:
+    lines = [
+        f"- **{info['name']}** (ID `{sid}`): зараховано як {info['direction']} → {info['category']}, угод: {info['deals']}"
+        for sid, info in sorted(new_sources.items())
+    ]
+    st.warning(
+        "❗ Виявлено нові джерела, яких ще немає в довіднику звіту. "
+        "Перевірте, чи правильно їх зараховано, і передайте, щоб додати їх у довідник:\n\n" + "\n".join(lines)
+    )
+
+# --------------------------------------------------
+# ПІДСУМОК ЗА ДЕНЬ (ВСІ НАПРЯМКИ)
 # --------------------------------------------------
 st.subheader("✅ Підсумок за день")
-c = st.columns(8)
-c[0].metric("Взято", total_day["Взято"])
-c[1].metric("Дозвон", total_day["Дозвон"])
-c[2].metric("ЦА", total_day["ЦА"])
-c[3].metric("Зацікавлені", total_day["Зацікавлені"])
-c[4].metric("Запис", total_day["Запис"])
-c[5].metric("В дзвінку", total_day["В дзвінку"])
-c[6].metric("В повідомленнях", total_day["В повідомленнях"])
-c[7].metric("База", total_day["База"])
+render_summary_table(totals)
 
 st.divider()
 
 # --------------------------------------------------
-# УКРАЇНА / ЗАКОРДОН — ТАБЛИЦІ (ДЕНЬ)
+# НАПРЯМКИ: УКРАЇНА / ЗАКОРДОН / ІНШЕ
 # --------------------------------------------------
-st.subheader("🇺🇦 Україна")
-ua_data = day_region_category_source.get("Україна", {})
-render_grouped_region_table(ua_data)
-
-st.subheader("🌍 Закордон")
-foreign_data = day_region_category_source.get("Закордон", {})
-render_grouped_region_table(foreign_data)
-
-st.divider()
+REGION_TITLES = {"Україна": "🇺🇦 Україна", "Закордон": "🌍 Закордон", "Інше": "❔ Інше (країна не вказана)"}
+for direction_key, direction_label in DIRECTIONS.items():
+    st.header(direction_label)
+    direction_tables = tables.get(direction_key, {})
+    if not any(direction_tables.get(region) for region in REGIONS):
+        st.info("Немає даних за обраний день.")
+        continue
+    for region in REGIONS:
+        region_data = direction_tables.get(region, {})
+        if region == "Інше" and not region_data:
+            continue
+        st.subheader(REGION_TITLES[region])
+        render_grouped_region_table(region_data)
+    st.divider()
 
 # --------------------------------------------------
 # DEAL LIST
 # --------------------------------------------------
 st.subheader("🧾 Деталізація по угодам")
-st.dataframe(rows, use_container_width=True)
+st.dataframe(
+    rows,
+    use_container_width=True,
+    column_config={"Посилання": st.column_config.LinkColumn("Посилання", display_text="Відкрити")},
+)
 
 # CSV export
 import csv, io
 buf = io.StringIO()
 fieldnames = [
-    "Угода №", "Номер телефона", "Назва картки", "Поточний статус",
+    "Угода №", "Посилання", "Напрямок", "Номер телефона", "Назва картки", "Поточний статус",
     "Джерело (ID)", "Джерело", "Термін", "Країна номера", "Категорія",
     "Інстаграм сегмент", "Спосіб запису",
     "Результат", "Причина / коментар"
@@ -1305,6 +1548,6 @@ for r in rows:
 st.download_button(
     "⬇️ Завантажити CSV",
     data=buf.getvalue().encode("utf-8"),
-    file_name=f"report_{manager_name}_{target_day.isoformat()}_{direction_key}.csv",
+    file_name=f"report_{manager_name}_{target_day.isoformat()}.csv",
     mime="text/csv",
 )
