@@ -98,7 +98,6 @@ BOOKING_METHOD_ENUM = {
     "47065": "Повідомлення",
 }
 
-BASE_SOURCE_ID = "35"
 CATALOG_SITE_SOURCE_ID = "UC_CATALOG"  # Каталог (Сайт)
 CHAT_BOT_SOURCE_ID = "UC_O6X5A5"       # Чат-бот
 
@@ -404,6 +403,8 @@ def level_from_stage(direction_key: str, category_id: int, stage_id: str) -> int
     # direction_key: "instagram", "site" або "chatbot"
     if category_id == CAT_SITE:
         return site_level_from_stage(stage_id)
+    if category_id == CAT_BASE:
+        return BASE35_STAGE_LEVEL.get(stage_id, 0)
 
     if direction_key == "site":
         # Раніше для Сайту бралась лише воронка 47: перехід одразу в консультацію
@@ -701,6 +702,42 @@ def term_text_from_raw(raw, enum_map: dict) -> str:
     if not s:
         return ""
     return enum_map.get(s, s)
+
+BASE35_STAGE_LEVEL: dict = {}  # стадія воронки 35 «База» -> рівень (заповнюється на початку звіту)
+
+def _base35_level_from_name(name: str, semantics: str) -> int:
+    n = _norm(name)
+    words = set(re.findall(r"\w+", n))
+    if "недозвон" in n or "не дозвон" in n or "не відпов" in n:
+        return 1
+    if "не ца" in n or "нецільов" in n or "не цільов" in n:
+        return 2
+    if "запис" in n or "запланов" in n or "консультац" in n or semantics == "S":
+        return 5
+    if "зацікав" in n:
+        return 4
+    if "ца" in words or "цільов" in n:
+        return 3
+    if "дозвон" in n or "додзвон" in n or "на звʼязку" in n or "на зв'язку" in n:
+        return 2
+    if "взят" in n or "в роботі" in n or "в роботу" in n:
+        return 1
+    return 0  # «Нова», передана в базу тощо — ще не взята в роботу
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def fetch_base35_stage_levels() -> dict:
+    try:
+        data = b24_get("crm.status.list", {"filter[ENTITY_ID]": f"DEAL_STAGE_{CAT_BASE}"})
+    except BitrixError:
+        return {}
+    out = {}
+    for it in data.get("result", []) or []:
+        if not isinstance(it, dict) or not it.get("STATUS_ID"):
+            continue
+        semantics = str(it.get("SEMANTICS") or (it.get("EXTRA") or {}).get("SEMANTICS") or "")[:1].upper()
+        out[str(it["STATUS_ID"])] = {"name": str(it.get("NAME") or ""),
+                                     "level": _base35_level_from_name(str(it.get("NAME") or ""), semantics)}
+    return out
 
 @st.cache_data(ttl=3600, show_spinner=False)
 def fetch_source_names() -> dict:
@@ -1121,6 +1158,22 @@ def base_session_start(history_rows, deal_created, target_day: date):
             start = i
     return rows, start
 
+def base35_session_start(rows, target_day: date):
+    """Воронка 35 «База»: угода точно база, правило місяця/14 днів не потрібне.
+    Відлік — від останнього входу у воронку 35 (або пізнішого підйому після 14+ днів без руху)."""
+    start = None
+    for i, (dt, r) in enumerate(rows):
+        day = to_local_date(dt)
+        if day > target_day:
+            break
+        in_base = int(r.get("CATEGORY_ID", -1)) == CAT_BASE
+        prev_in_base = i > 0 and int(rows[i - 1][1].get("CATEGORY_ID", -1)) == CAT_BASE
+        if in_base and not prev_in_base:
+            start = i
+        elif start is not None and i > 0 and (day - to_local_date(rows[i - 1][0])).days >= BASE_IDLE_DAYS:
+            start = i
+    return start
+
 def base_levels_on_day(direction_key: str, rows, start: int, target_day: date) -> set[int]:
     """Рівні бази рахуються з нуля від підйому, з усіма рівнями лівіше:
     картка була на ЦА, її перевели в Запис — Взято, Дозвон, ЦА, Зацікавлені, Запис."""
@@ -1233,6 +1286,9 @@ def build_report(manager_id: int, target_day: date, user: dict, only_deal_ids=No
 
     DYNAMIC_SOURCE_NAMES.clear()
     DYNAMIC_SOURCE_NAMES.update(fetch_source_names())
+    base35_stages = fetch_base35_stage_levels()
+    BASE35_STAGE_LEVEL.clear()
+    BASE35_STAGE_LEVEL.update({sid: info["level"] for sid, info in base35_stages.items()})
 
     planner_enum = fetch_deal_userfield_enum_map(PLANNER_FIELD)
     planner_options, planner_status = resolve_planner_options(
@@ -1351,32 +1407,27 @@ def build_report(manager_id: int, target_day: date, user: dict, only_deal_ids=No
         total = totals[direction_key]
         table = tables[direction_key]
 
-        moved_to_base_today = moved_to_category_on_day(history, target_day, CAT_BASE)
         # Угоди Чат-бота, створені одразу в 65, рахуються за стадіями 65, а не як перехід у воронку:
         # інакше "Взято, Дозвон" ставились у день створення, а не в день, коли угоду взяли
         born_in_rings = source_id == CHAT_BOT_SOURCE_ID and born_in_category(history, CAT_RINGS_TO_OTHER)
         moved_to_rings_today = not born_in_rings and moved_to_category_on_day(history, target_day, CAT_RINGS_TO_OTHER)
 
-        if moved_to_base_today:
-            _, _, max_today = max_levels_before_and_on_day(direction_key, history, target_day, born_in_rings)
-            base_max_level = max(3, min(max_today, 4))  # мінімум до ЦА, максимум до Зацікавлені
-            base_levels = set(range(1, base_max_level + 1))
-
-            add_levels(total, base_levels)
-            # Спосіб запису не рахуємо: База обмежена рівнем "Зацікавлені", Запису тут немає
-            total["База"] += 1
-
-            add_row(**common, category="База",
-                    result="ДЕНЬ: " + ", ".join(LEVEL_NAMES[l] for l in sorted(base_levels)),
-                    reason="CATEGORY 35: перехід у воронку База (без розбивки по джерелах та регіонах)")
-            note(deal_id, "Зараховано як «База»: " + ", ".join(LEVEL_NAMES[l] for l in sorted(base_levels))
-                 + ". База показується лише в підсумку, без розбивки по напрямках.")
-            continue
-
         # ---------- БАЗА ----------
         base_category = None
         base_levels = None
-        if direction_key != "chatbot":
+        sorted_rows = _sorted_history(history)
+        base35_start = base35_session_start(sorted_rows, target_day)
+        if base35_start is not None:
+            # Воронка 35: напрямок і категорія бази — за джерелом
+            if direction_key != "chatbot":
+                direction_key = "site" if bucket_from_source_site(source_id) else "instagram"
+                total = totals[direction_key]
+                table = tables[direction_key]
+                common["direction_key"] = direction_key
+            base_category = (BASE_RINGS_CATEGORY if is_base_rings_source(source_id)
+                             else BASE_CATEGORY_BY_DIRECTION.get(direction_key, "База"))
+            base_levels = base_levels_on_day(direction_key, sorted_rows, base35_start, target_day)
+        elif direction_key != "chatbot":
             sorted_rows, base_start = base_session_start(history, d.get("DATE_CREATE"), target_day)
             if base_start is not None:
                 base_levels = base_levels_on_day(direction_key, sorted_rows, base_start, target_day)
@@ -1406,6 +1457,7 @@ def build_report(manager_id: int, target_day: date, user: dict, only_deal_ids=No
                 note(deal_id, f"Угода рахується як «{base_category}», але в цей день не піднялася на новий рівень.")
                 continue
             cell = table[region_group][base_category][source_name]
+            total["База"] += 1
             add_levels(total, base_levels)
             add_levels(cell, base_levels)
             if 5 in base_levels:
@@ -1419,7 +1471,8 @@ def build_report(manager_id: int, target_day: date, user: dict, only_deal_ids=No
                 result_parts.append("Онлайн-продаж")
             add_row(**common, category=base_category, region_group=region_group,
                     result="ДЕНЬ: " + ", ".join(result_parts),
-                    reason=("джерело «Клієнт з бази каблучок»" if base_category == BASE_RINGS_CATEGORY else
+                    reason=("воронка 35 «База»" if base35_start is not None else
+                            "джерело «Клієнт з бази каблучок»" if base_category == BASE_RINGS_CATEGORY else
                             "джерело «З каблучок в обручки»" if source_id in BASE_INSTAGRAM_SOURCE_IDS else
                             f"стара картка (створена в минулому місяці), {BASE_IDLE_DAYS}+ днів без руху — база"))
             note(deal_id, f"Зараховано як «{base_category}»: " + ", ".join(result_parts)
@@ -1442,33 +1495,9 @@ def build_report(manager_id: int, target_day: date, user: dict, only_deal_ids=No
             note(deal_id, "Угода зараз у воронці «Каблучки ЦА Ближчим часом», але перейшла туди не в цей день.")
             continue
 
-        if cat_now == CAT_BASE:
-            skipped["CATEGORY 35: не було переходу в цю воронку у цей день"] += 1
-            note(deal_id, "Угода зараз у воронці «База», але перейшла туди не в цей день.")
-            continue
-
         if not has_real_stage_change_on_day(history, target_day):
             ignored_no_real_stage_change += 1
             note(deal_id, "У цей день не було реальної зміни стадії (лише повтор тієї самої стадії).")
-            continue
-
-        # SOURCE 35 ("Лендинг 2 за 1 ОФФЕР"):
-        # рахуємо як "База" (тільки у Підсумку за день + Деталізації),
-        # без розбивки по джерелах/Україна-Закордон.
-        if source_id == BASE_SOURCE_ID:
-            _, _, max_today = max_levels_before_and_on_day(direction_key, history, target_day, born_in_rings)
-            base_max_level = max(3, min(max_today, 4))  # мінімум до ЦА, максимум до Зацікавлені
-            base_levels = set(range(1, base_max_level + 1))
-
-            add_levels(total, base_levels)
-            # Спосіб запису не рахуємо: База обмежена рівнем "Зацікавлені", Запису тут немає
-            total["База"] += 1
-
-            add_row(**common, category="База",
-                    result="ДЕНЬ: " + ", ".join(LEVEL_NAMES[l] for l in sorted(base_levels)),
-                    reason="SOURCE 35: рахуємо як База (без розбивки по джерелах та регіонах)")
-            note(deal_id, "Зараховано як «База» (джерело «Лендинг 2 за 1 ОФФЕР»): "
-                 + ", ".join(LEVEL_NAMES[l] for l in sorted(base_levels)) + ".")
             continue
 
         insta_term = instagram_term_segment(term_text) if bucket == "Інстаграм" else ""
@@ -1522,6 +1551,7 @@ def build_report(manager_id: int, target_day: date, user: dict, only_deal_ids=No
         "skipped_reasons": dict(skipped),
         "planner_status": planner_status,
         "planner_labels": sorted(planner_enum.get(oid, oid) for oid in planner_options),
+        "base35_stages": base35_stages,
     }
 
     return {
@@ -1811,3 +1841,14 @@ st.download_button(
     file_name=f"report_{manager_name}_{target_day.isoformat()}.csv",
     mime="text/csv",
 )
+
+base35_stages = meta.get("base35_stages") or {}
+if base35_stages:
+    with st.expander("ℹ️ Воронка «База»: як стадії переводяться в рівні"):
+        st.caption("Рівень визначається за назвою стадії. Якщо якась стадія переведена неправильно — "
+                   "повідомте адміністратору звіту.")
+        level_label = {0: "— (ще не взята в роботу)", **LEVEL_NAMES}
+        render_html_table(
+            ["Стадія", "Рівень у звіті"],
+            [[info["name"], level_label.get(info["level"], info["level"])] for info in base35_stages.values()],
+        )
