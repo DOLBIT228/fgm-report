@@ -102,6 +102,13 @@ BASE_SOURCE_ID = "35"
 CATALOG_SITE_SOURCE_ID = "UC_CATALOG"  # Каталог (Сайт)
 CHAT_BOT_SOURCE_ID = "UC_O6X5A5"       # Чат-бот
 
+# База (повторна робота зі старими картками)
+BASE_IDLE_DAYS = 14                                  # стільки днів без зміни стадії перед підйомом
+BASE_RINGS_SOURCE_NAMES = {"клієнт з бази каблучок"} # «База каблучки» — лише за джерелом
+BASE_CATEGORY_BY_DIRECTION = {"instagram": "База", "site": "База Сайт"}  # Чат-бот поки не виділяємо
+BASE_RINGS_CATEGORY = "База каблучки"
+BASE_INSTAGRAM_SOURCE_IDS = {"UC_PA64VK"}            # «З каблучок в обручки» — завжди «База» (Інстаграм)
+
 # ======================================================
 # HELPERS
 # ======================================================
@@ -853,7 +860,7 @@ def _fetch_deals_by_ids_filtered(filter_key, filter_value, deal_ids: list[int]):
                 "UTM_CONTENT",
                 "UTM_TERM",
                 TERM_FIELD, PHONE_REGION_FIELD, BOOKING_METHOD_FIELD,
-                PLANNER_FIELD,
+                PLANNER_FIELD, "DATE_CREATE",
             ],
             "start": 0
         }
@@ -1082,6 +1089,50 @@ def deal_belongs_to_manager(deal: dict, history_rows, target_day: date, manager_
     ):
         return planner in planner_options
     return assigned == int(manager_id)
+
+def is_base_rings_source(source_id: str) -> bool:
+    return _norm(source_name_from_id(source_id)) in BASE_RINGS_SOURCE_NAMES
+
+def _sorted_history(history_rows):
+    rows = []
+    for r in history_rows:
+        dt = parse_dt(r.get("CREATED_TIME"))
+        if dt:
+            rows.append((dt, r))
+    return sorted(rows, key=lambda x: x[0])
+
+def base_session_start(history_rows, deal_created, target_day: date):
+    """Підйом картки з бази: зміна стадії, перед якою картка BASE_IDLE_DAYS+ днів стояла без руху,
+    і картку створено в попередньому календарному місяці (або раніше) відносно цієї зміни.
+    Обидві умови — разом. З моменту підйому всі наступні рухи — теж база.
+    Повертає (відсортована історія, індекс останнього підйому до кінця дня або None)."""
+    rows = _sorted_history(history_rows)
+    if len(rows) < 2:
+        return rows, None
+    created_dt = parse_dt(deal_created) if deal_created else None
+    created = to_local_date(created_dt) if created_dt else to_local_date(rows[0][0])
+    start = None
+    for i in range(1, len(rows)):
+        day = to_local_date(rows[i][0])
+        if day > target_day:
+            break
+        prev = to_local_date(rows[i - 1][0])
+        if (day - prev).days >= BASE_IDLE_DAYS and (created.year, created.month) < (day.year, day.month):
+            start = i
+    return rows, start
+
+def base_levels_on_day(direction_key: str, rows, start: int, target_day: date) -> set[int]:
+    """Рівні бази рахуються з нуля від підйому, з усіма рівнями лівіше:
+    картка була на ЦА, її перевели в Запис — Взято, Дозвон, ЦА, Зацікавлені, Запис."""
+    max_before = max_today = 0
+    for dt, r in rows[start:]:
+        day = to_local_date(dt)
+        lvl = level_from_stage(direction_key, int(r.get("CATEGORY_ID", -1)), str(r.get("STAGE_ID") or ""))
+        if day < target_day:
+            max_before = max(max_before, lvl)
+        elif day == target_day:
+            max_today = max(max_today, lvl)
+    return set(range(max_before + 1, max_today + 1))
 
 def explain_not_owner(deal: dict, history_rows, target_day: date, planner_options: set[str],
                       planner_status: str, planner_empty_ids: set[str], planner_enum: dict) -> str:
@@ -1320,6 +1371,59 @@ def build_report(manager_id: int, target_day: date, user: dict, only_deal_ids=No
                     reason="CATEGORY 35: перехід у воронку База (без розбивки по джерелах та регіонах)")
             note(deal_id, "Зараховано як «База»: " + ", ".join(LEVEL_NAMES[l] for l in sorted(base_levels))
                  + ". База показується лише в підсумку, без розбивки по напрямках.")
+            continue
+
+        # ---------- БАЗА ----------
+        base_category = None
+        base_levels = None
+        if direction_key != "chatbot":
+            sorted_rows, base_start = base_session_start(history, d.get("DATE_CREATE"), target_day)
+            if base_start is not None:
+                base_levels = base_levels_on_day(direction_key, sorted_rows, base_start, target_day)
+            if is_base_rings_source(source_id):
+                base_category = BASE_RINGS_CATEGORY  # без правила місяця і 14 днів
+            elif source_id in BASE_INSTAGRAM_SOURCE_IDS:
+                base_category = "База"               # «З каблучок в обручки»: без правила місяця і 14 днів
+            elif base_start is not None:
+                base_category = BASE_CATEGORY_BY_DIRECTION.get(direction_key)
+            if base_category and base_start is None:
+                base_levels = None                   # свіжа картка — рівні як звичайно
+        if base_category:
+            if not has_real_stage_change_on_day(history, target_day):
+                ignored_no_real_stage_change += 1
+                note(deal_id, "У цей день не було реальної зміни стадії (лише повтор тієї самої стадії).")
+                continue
+            if base_levels is None:
+                base_levels, base_reason, _, _ = levels_gained_on_day(direction_key, history, target_day, born_in_rings)
+            else:
+                base_reason = "база: рівні з нуля від підйому картки"
+            online_sale_today = (
+                moved_to_category_on_day(history, target_day, CAT_CHAT_SALES)
+                and not was_in_category_before_day(history, target_day, CAT_CHAT_SALES)
+            )
+            if not base_levels and not online_sale_today:
+                skipped[base_reason] += 1
+                note(deal_id, f"Угода рахується як «{base_category}», але в цей день не піднялася на новий рівень.")
+                continue
+            cell = table[region_group][base_category][source_name]
+            add_levels(total, base_levels)
+            add_levels(cell, base_levels)
+            if 5 in base_levels:
+                add_booking(total, booking_method)
+                add_booking(cell, booking_method)
+            if online_sale_today:
+                total["Онлайн-продаж"] += 1
+                cell["Онлайн-продаж"] += 1
+            result_parts = [LEVEL_NAMES[l] for l in sorted(base_levels)]
+            if online_sale_today:
+                result_parts.append("Онлайн-продаж")
+            add_row(**common, category=base_category, region_group=region_group,
+                    result="ДЕНЬ: " + ", ".join(result_parts),
+                    reason=("джерело «Клієнт з бази каблучок»" if base_category == BASE_RINGS_CATEGORY else
+                            "джерело «З каблучок в обручки»" if source_id in BASE_INSTAGRAM_SOURCE_IDS else
+                            f"стара картка (створена в минулому місяці), {BASE_IDLE_DAYS}+ днів без руху — база"))
+            note(deal_id, f"Зараховано як «{base_category}»: " + ", ".join(result_parts)
+                 + f" ({DIRECTIONS[direction_key]}, {region_group}).")
             continue
 
         if moved_to_rings_today:
