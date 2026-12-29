@@ -705,24 +705,26 @@ def term_text_from_raw(raw, enum_map: dict) -> str:
 
 BASE35_STAGE_LEVEL: dict = {}  # стадія воронки 35 «База» -> рівень (заповнюється на початку звіту)
 
-def _base35_level_from_name(name: str, semantics: str) -> int:
+# Стадії воронки 35 «База (обручки)» -> рівень. Рівень включає всі рівні лівіше
+# (ЦА = Взято, Дозвон, ЦА). Ключ — назва стадії (нижній регістр), або її початок.
+BASE35_LEVEL_BY_NAME = {
+    "2 стадія": 0,                        # відклали підбір — лежить, поки не візьмуть як базу
+    "новий лід (клієнт з каблуч": 1,      # нові картки «Клієнт з бази каблучок»
+    "2-3 дзвінок": 1,                     # недодзвон
+    "вийшов у переписці": 2,              # відписав на розсилку після недодзвону = Додзвон
+    "ца на потім": 3,
+    "ца актуально зараз": 3,
+    "зацікавлені в консультації": 4,
+    "обирають час": 4,
+    "запланована консультація": 5,        # фінал: далі картку переводять у воронку за форматом запису
+}
+
+def _base35_level_from_name(name: str) -> int | None:
     n = _norm(name)
-    words = set(re.findall(r"\w+", n))
-    if "недозвон" in n or "не дозвон" in n or "не відпов" in n:
-        return 1
-    if "не ца" in n or "нецільов" in n or "не цільов" in n:
-        return 2
-    if "запис" in n or "запланов" in n or "консультац" in n or semantics == "S":
-        return 5
-    if "зацікав" in n:
-        return 4
-    if "ца" in words or "цільов" in n:
-        return 3
-    if "дозвон" in n or "додзвон" in n or "на звʼязку" in n or "на зв'язку" in n:
-        return 2
-    if "взят" in n or "в роботі" in n or "в роботу" in n:
-        return 1
-    return 0  # «Нова», передана в базу тощо — ще не взята в роботу
+    for key, level in BASE35_LEVEL_BY_NAME.items():
+        if n == key or n.startswith(key):
+            return level
+    return None  # невідома стадія — рівня не дає, показується в таблиці відповідностей
 
 @st.cache_data(ttl=3600, show_spinner=False)
 def fetch_base35_stage_levels() -> dict:
@@ -734,9 +736,8 @@ def fetch_base35_stage_levels() -> dict:
     for it in data.get("result", []) or []:
         if not isinstance(it, dict) or not it.get("STATUS_ID"):
             continue
-        semantics = str(it.get("SEMANTICS") or (it.get("EXTRA") or {}).get("SEMANTICS") or "")[:1].upper()
         out[str(it["STATUS_ID"])] = {"name": str(it.get("NAME") or ""),
-                                     "level": _base35_level_from_name(str(it.get("NAME") or ""), semantics)}
+                                     "level": _base35_level_from_name(str(it.get("NAME") or ""))}
     return out
 
 @st.cache_data(ttl=3600, show_spinner=False)
@@ -1288,7 +1289,7 @@ def build_report(manager_id: int, target_day: date, user: dict, only_deal_ids=No
     DYNAMIC_SOURCE_NAMES.update(fetch_source_names())
     base35_stages = fetch_base35_stage_levels()
     BASE35_STAGE_LEVEL.clear()
-    BASE35_STAGE_LEVEL.update({sid: info["level"] for sid, info in base35_stages.items()})
+    BASE35_STAGE_LEVEL.update({sid: info["level"] or 0 for sid, info in base35_stages.items()})
 
     planner_enum = fetch_deal_userfield_enum_map(PLANNER_FIELD)
     planner_options, planner_status = resolve_planner_options(
@@ -1845,10 +1846,17 @@ st.download_button(
 base35_stages = meta.get("base35_stages") or {}
 if base35_stages:
     with st.expander("ℹ️ Воронка «База»: як стадії переводяться в рівні"):
-        st.caption("Рівень визначається за назвою стадії. Якщо якась стадія переведена неправильно — "
+        st.caption("Рівень стадії включає всі рівні лівіше. Якщо стадію перейменують або додадуть нову — "
                    "повідомте адміністратору звіту.")
-        level_label = {0: "— (ще не взята в роботу)", **LEVEL_NAMES}
-        render_html_table(
-            ["Стадія", "Рівень у звіті"],
-            [[info["name"], level_label.get(info["level"], info["level"])] for info in base35_stages.values()],
-        )
+        def level_text(level):
+            if level is None:
+                return "❓ не визначено — не рахується"
+            if level == 0:
+                return "— (лежить, ще не взята в роботу)"
+            return ", ".join(LEVEL_NAMES[l] for l in range(1, level + 1))
+        unknown = [info["name"] for info in base35_stages.values() if info["level"] is None]
+        if unknown:
+            st.warning("Стадії воронки «База» без відповідності: " + ", ".join(unknown)
+                       + ". Рух у ці стадії не дає рівня — повідомте адміністратору звіту.")
+        render_html_table(["Стадія", "Рівні у звіті"],
+                          [[info["name"], level_text(info["level"])] for info in base35_stages.values()])
