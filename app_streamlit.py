@@ -1281,11 +1281,15 @@ def build_report(manager_id: int, target_day: date, user: dict, only_deal_ids=No
 
         direction_key = deal_direction(history, target_day, source_id)
         # Чат-бот: якщо менеджер не заповнив країну — визначаємо за кодом номера
+        # Номера немає зовсім — країну ще не визначити, такі угоди рахуються в Україну.
         if direction_key == "chatbot" and region_group == "Інше":
             phone_region = region_from_phone(phone)
             if phone_region:
                 region_group = phone_region
                 region_label = f"{phone_region} (за номером)"
+            else:
+                region_group = "Україна"
+                region_label = "Україна (без номера)"
         bucket = deal_bucket(direction_key, source_id, term_text)
         status = f"{cat_now}:{stage_now}"
         common = dict(
